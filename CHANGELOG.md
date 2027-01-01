@@ -51,7 +51,7 @@ All notable changes to this project are documented here.
   local-build overlay.
 - `C1PRO_FALLBACK_REFRESH_INTERVAL` (default 1800s) for opaque tokens without JWT
   `exp`, so they refresh on first use and then periodically.
-- HACS validation workflow and `.[test]` extra (`aiohttp`, `voluptuous`).
+- HACS validation workflow, brand icon/category metadata, and `.[test]` extra (`aiohttp`, `voluptuous`).
 - Tests for installer env-file sync, credentials detection, and compose layout.
 
 ### Changed
