@@ -185,6 +185,7 @@ class CoreTests(unittest.TestCase):
                     "SUNLOGIN_REFRESH_TOKEN": "",
                     "SUNLOGIN_USERNAME": "",
                     "SUNLOGIN_PASSWORD": "",
+                    "C1PRO_DISABLE_KEYCHAIN": "1",
                 },
             ), mock.patch.object(app, "smartplugs", return_value=raw):
                 with contextlib.redirect_stdout(io.StringIO()) as captured:

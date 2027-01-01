@@ -695,7 +695,6 @@ class BridgeState:
 
     def _authenticate(self, force_refresh: bool = False) -> None:
         access = self._get_credential("access_token", "SUNLOGIN_TOKEN")
-        refresh = self._get_credential("refresh_token", "SUNLOGIN_REFRESH_TOKEN")
 
         if access and not force_refresh:
             try:
@@ -708,6 +707,7 @@ class BridgeState:
                     self._apply_device(devices)
                 return
 
+        refresh = self._get_credential("refresh_token", "SUNLOGIN_REFRESH_TOKEN")
         if access and refresh:
             try:
                 tokens = refresh_tokens(access, refresh, self.timeout)
