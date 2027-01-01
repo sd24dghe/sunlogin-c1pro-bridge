@@ -17,22 +17,22 @@
         "title": "Re-authenticate Sunlogin C1Pro Bridge",
         "description": "The bridge token for {url} is no longer valid. Enter a new local API token.",
         "data": {
-          "token": "Bridge token"
+          "token": "[%key:component::c1pro_bridge::config::step::user::data::token%]"
         },
         "data_description": {
-          "token": "The token configured in C1PRO_BRIDGE_TOKEN on the bridge."
+          "token": "[%key:component::c1pro_bridge::config::step::user::data_description::token%]"
         }
       },
       "reconfigure": {
         "title": "Reconfigure Sunlogin C1Pro Bridge",
         "description": "Update the bridge URL and/or local API token.",
         "data": {
-          "url": "Bridge URL",
-          "token": "Bridge token"
+          "url": "[%key:component::c1pro_bridge::config::step::user::data::url%]",
+          "token": "[%key:component::c1pro_bridge::config::step::user::data::token%]"
         },
         "data_description": {
-          "url": "For example http://192.168.1.50:8787",
-          "token": "Optional for a loopback-only bridge; required for LAN mode."
+          "url": "[%key:component::c1pro_bridge::config::step::user::data_description::url%]",
+          "token": "[%key:component::c1pro_bridge::config::step::user::data_description::token%]"
         }
       }
     },

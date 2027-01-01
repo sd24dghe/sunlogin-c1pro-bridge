@@ -1,6 +1,9 @@
 {
   "domain": "c1pro_bridge",
   "name": "Sunlogin C1Pro Bridge",
+  "categories": [
+    "plugs_switches"
+  ],
   "codeowners": [
     "@sd24dghe"
   ],
@@ -10,8 +13,5 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/sd24dghe/sunlogin-c1pro-bridge/issues",
   "requirements": [],
-  "version": "1.0.2",
-  "categories": [
-    "plugs_switches"
-  ]
+  "version": "1.0.2"
 }

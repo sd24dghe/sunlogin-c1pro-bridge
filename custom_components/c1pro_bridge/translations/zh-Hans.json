@@ -17,22 +17,22 @@
         "title": "重新验证向日葵 C1Pro 桥接",
         "description": "桥接 {url} 的本地 API Token 已失效，请输入新的 Token。",
         "data": {
-          "token": "桥接 Token"
+          "token": "[%key:component::c1pro_bridge::config::step::user::data::token%]"
         },
         "data_description": {
-          "token": "在桥接服务上通过 C1PRO_BRIDGE_TOKEN 配置的 Token。"
+          "token": "[%key:component::c1pro_bridge::config::step::user::data_description::token%]"
         }
       },
       "reconfigure": {
         "title": "重新配置向日葵 C1Pro 桥接",
         "description": "修改桥接地址或本地 API Token。",
         "data": {
-          "url": "桥接地址",
-          "token": "桥接 Token"
+          "url": "[%key:component::c1pro_bridge::config::step::user::data::url%]",
+          "token": "[%key:component::c1pro_bridge::config::step::user::data::token%]"
         },
         "data_description": {
-          "url": "例如 http://192.168.1.50:8787",
-          "token": "仅本机回环时可留空；局域网模式必须填写。"
+          "url": "[%key:component::c1pro_bridge::config::step::user::data_description::url%]",
+          "token": "[%key:component::c1pro_bridge::config::step::user::data_description::token%]"
         }
       }
     },
