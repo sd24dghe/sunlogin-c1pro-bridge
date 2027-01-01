@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sunlogin-c1pro-bridge"
+version = "0.1.0"
+description = "Local HTTP control bridge for Sunlogin C1Pro smart plugs"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "sunlogin-c1pro-bridge contributors"}]
+keywords = ["sunlogin", "oray", "c1pro", "smart-plug", "home-automation"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
+dependencies = ["qrcode>=7.4"]
+
+[project.urls]
+Homepage = "https://github.com/sd24dghe/sunlogin-c1pro-bridge"
+Issues = "https://github.com/sd24dghe/sunlogin-c1pro-bridge/issues"
+
+[project.scripts]
+c1pro-bridge = "c1pro_bridge.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
