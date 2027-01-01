@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sunlogin-c1pro-bridge"
-version = "0.2.0"
+version = "1.0.1"
 description = "Local HTTP control bridge for Sunlogin C1Pro smart plugs"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [{name = "sd24dghe"}]
-keywords = ["sunlogin", "oray", "c1pro", "smart-plug", "home-automation", "home-assistant", "rest-api", "nas"]
+keywords = ["sunlogin", "oray", "c1pro", "smart-plug", "home-automation", "home-assistant", "rest-api", "nas", "mqtt", "docker"]
 classifiers = [
   "License :: OSI Approved :: MIT License",
   "Operating System :: MacOS",
@@ -22,7 +22,7 @@ classifiers = [
   "Programming Language :: Python :: 3.13",
   "Topic :: Home Automation",
 ]
-dependencies = ["qrcode>=7.4"]
+dependencies = ["qrcode>=7.4", "paho-mqtt>=2.0"]
 
 [project.urls]
 Homepage = "https://github.com/sd24dghe/sunlogin-c1pro-bridge"

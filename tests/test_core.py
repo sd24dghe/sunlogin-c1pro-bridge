@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import io
@@ -7,12 +8,23 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from c1pro_bridge import app
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _make_jwt(exp: int) -> str:
+    header = _b64(json.dumps({"alg": "none", "typ": "JWT"}).encode())
+    payload = _b64(json.dumps({"exp": exp}).encode())
+    return f"{header}.{payload}.signature"
 
 
 class CoreTests(unittest.TestCase):
@@ -231,6 +243,236 @@ class CoreTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()) as captured:
                 self.assertEqual(app.serve(args), 2)
         self.assertIn("C1PRO_BRIDGE_TOKEN", captured.getvalue())
+
+    def test_jwt_expiry_and_refresh_margin(self) -> None:
+        token = _make_jwt(int(time.time()) + 7200)
+        self.assertEqual(app._jwt_expiry(token), int(time.time()) + 7200)
+        state = app.BridgeState(
+            app.CredentialStore(tempfile.gettempdir(), use_keychain=False),
+            match=None,
+            sn=None,
+            timeout=6.0,
+            qr_port=8789,
+        )
+        self.assertFalse(state._needs_refresh(token))
+        near = _make_jwt(int(time.time()) + 300)
+        self.assertTrue(state._needs_refresh(near))
+
+    def test_authenticate_refreshes_near_expiry_before_use(self) -> None:
+        near = _make_jwt(int(time.time()) + 300)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            store.update({"access_token": near, "refresh_token": "old-refresh"})
+            state = app.BridgeState(
+                store, match=None, sn=None, timeout=6.0, qr_port=8789
+            )
+            refreshed: list[str] = []
+
+            def fake_refresh(access: str, refresh: str, timeout: float):
+                refreshed.append(refresh)
+                return {"access_token": "new-access", "refresh_token": "new-refresh"}
+
+            def fake_devices(token: str, timeout: float):
+                self.assertEqual(token, "new-access")
+                return [{"sn": "SN1234", "model": "C1Pro-BLE-V3"}]
+
+            with mock.patch.object(app, "refresh_tokens", fake_refresh), mock.patch.object(
+                app, "smartplugs", fake_devices
+            ), mock.patch.object(app, "login_tokens") as login:
+                state.authenticate()
+            self.assertEqual(refreshed, ["old-refresh"])
+            self.assertEqual(state.token, "new-access")
+            self.assertEqual(store.get("access_token"), "new-access")
+            self.assertEqual(store.get("refresh_token"), "new-refresh")
+            self.assertEqual(state.sn, "SN1234")
+            login.assert_not_called()
+
+    def test_authenticate_skips_refresh_when_token_is_fresh(self) -> None:
+        fresh = _make_jwt(int(time.time()) + 7200)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            store.update({"access_token": fresh, "refresh_token": "refresh"})
+            state = app.BridgeState(
+                store, match=None, sn=None, timeout=6.0, qr_port=8789
+            )
+            with mock.patch.object(app, "refresh_tokens") as refresh, mock.patch.object(
+                app,
+                "smartplugs",
+                return_value=[{"sn": "SN1234", "model": "C1Pro-BLE-V3"}],
+            ), mock.patch.object(app, "login_tokens"):
+                state.authenticate()
+        refresh.assert_not_called()
+        self.assertEqual(state.token, fresh)
+
+    def test_maintain_refreshes_near_expiry(self) -> None:
+        near = _make_jwt(int(time.time()) + 300)
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            store.update({"access_token": near, "refresh_token": "refresh"})
+            state = app.BridgeState(
+                store, match=None, sn=None, timeout=6.0, qr_port=8789
+            )
+            state.token = near
+            state.sn = "SN1234"
+            with mock.patch.object(
+                app,
+                "refresh_tokens",
+                return_value={"access_token": "new-access", "refresh_token": "new-refresh"},
+            ) as refresh:
+                state.maintain()
+        refresh.assert_called_once()
+        self.assertEqual(state.token, "new-access")
+
+    def test_status_cache_and_force_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            state = app.BridgeState(
+                store,
+                match=None,
+                sn=None,
+                timeout=6.0,
+                qr_port=8789,
+                cache_ttl=5.0,
+            )
+            state.token = "token"
+            state.sn = "SN1234"
+            calls: list[str] = []
+
+            def fake_plug(token, sn, api_name, timeout, extra=None):
+                calls.append(api_name)
+                return True, {"response": [{"index": 0, "status": 1}]}, ""
+
+            with mock.patch.object(app, "plug_request", fake_plug):
+                value, meta = state.poll_status()
+                self.assertEqual(value, 1)
+                self.assertFalse(meta["cached"])
+                value, meta = state.poll_status()
+                self.assertEqual(value, 1)
+                self.assertTrue(meta["cached"])
+                self.assertEqual(calls, ["get_plug_status"])
+                value, meta = state.poll_status(force=True)
+                self.assertEqual(value, 1)
+                self.assertFalse(meta["cached"])
+        self.assertEqual(calls, ["get_plug_status", "get_plug_status"])
+
+    def test_optimistic_update_and_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            state = app.BridgeState(
+                store,
+                match=None,
+                sn=None,
+                timeout=6.0,
+                qr_port=8789,
+                cache_ttl=5.0,
+                confirm_timeout=1.0,
+                confirm_interval=0.01,
+            )
+            state.token = "token"
+            state.sn = "SN1234"
+            calls: list[str] = []
+            mode = {"fail": False}
+
+            def fake_plug(token, sn, api_name, timeout, extra=None):
+                calls.append(api_name)
+                if api_name == "set_plug_status":
+                    if mode["fail"]:
+                        return False, {"error": "boom"}, "error=boom"
+                    return True, {"result": False}, ""
+                return True, {"response": [{"index": 0, "status": 0}]}, ""
+
+            with mock.patch.object(app, "plug_request", fake_plug):
+                value, meta = state.request_state(0)
+                self.assertEqual(value, 0)
+                self.assertTrue(meta["pending"])
+                self.assertEqual(calls, [])
+                self.assertEqual(state.current_state()[0], 0)
+                self.assertTrue(state.pending)
+                state.process_pending_command()
+                self.assertFalse(state.pending)
+                self.assertEqual(state.current_state()[0], 0)
+                self.assertEqual(calls, ["set_plug_status", "get_plug_status"])
+
+                # Establish a confirmed state, then fail the next command.
+                state.poll_status(force=True)
+                self.assertEqual(state.current_state()[0], 0)
+                calls.clear()
+                mode["fail"] = True
+                state.request_state(1)
+                state.process_pending_command()
+                self.assertFalse(state.pending)
+                self.assertEqual(state.current_state()[0], 0)
+                self.assertEqual(state.current_state()[1]["source"], "error")
+
+    def test_profiles_loader_and_pool_builder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "default": "home",
+                        "profiles": [
+                            {"name": "home", "match": "1234"},
+                            {"name": "office", "sn": "SN5678", "mqtt_node_id": "office"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = app.load_profiles(path)
+            self.assertEqual(config.default, "home")
+            self.assertEqual([p.name for p in config.profiles], ["home", "office"])
+            self.assertEqual(config.profiles[1].sn, "SN5678")
+            args = SimpleNamespace(
+                config_dir=tmp,
+                timeout=6.0,
+                qr_port=8789,
+                qr_on_alert=False,
+                match=None,
+                sn=None,
+                profiles_file=str(path),
+                default_profile=None,
+            )
+            with mock.patch.object(app.BridgeState, "authenticate", return_value=None):
+                pool = app._build_bridge_pool(args)
+        self.assertEqual(pool.default, "home")
+        self.assertEqual(set(pool.states), {"home", "office"})
+        self.assertEqual(pool.get("office").exact_sn, "SN5678")
+        self.assertTrue(
+            pool.get("office").store.config_dir.name == "office"
+            and pool.get("office").store.config_dir.parent.name == "profiles"
+        )
+
+    def test_profiles_reject_match_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "profiles.json"
+            path.write_text(
+                json.dumps({"profiles": [{"name": "home"}]}), encoding="utf-8"
+            )
+            args = SimpleNamespace(
+                config_dir=tmp,
+                timeout=6.0,
+                qr_port=8789,
+                qr_on_alert=False,
+                match="1234",
+                sn=None,
+                profiles_file=str(path),
+                default_profile=None,
+            )
+            with self.assertRaises(app.ProfileConfigError):
+                app._build_bridge_pool(args)
+
+    def test_profile_keychain_namespace(self) -> None:
+        store = app.CredentialStore(
+            tempfile.gettempdir(),
+            use_keychain=False,
+            keychain_namespace="profile.home",
+        )
+        self.assertEqual(
+            store.keychain_names["access_token"],
+            "com.c1pro.bridge.profile.home.access_token",
+        )
+
 
 
 if __name__ == "__main__":

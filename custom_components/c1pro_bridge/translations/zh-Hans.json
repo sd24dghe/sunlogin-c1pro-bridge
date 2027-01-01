@@ -1,0 +1,27 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "向日葵 C1Pro 本地控制桥",
+        "description": "连接到局域网中正在运行的 c1pro-bridge。",
+        "data": {
+          "url": "桥接服务地址",
+          "token": "桥接服务 Token"
+        },
+        "data_description": {
+          "url": "例如 http://192.168.1.50:8787",
+          "token": "只监听回环地址时可留空；局域网模式必须填写。"
+        }
+      }
+    },
+    "error": {
+      "invalid_url": "请输入 http:// 或 https:// 开头的地址。",
+      "invalid_auth": "桥接服务拒绝了该 Token。",
+      "cannot_connect": "无法连接桥接服务，请检查地址和网络。",
+      "unknown": "发生未知错误。"
+    },
+    "abort": {
+      "already_configured": "这个桥接服务已经添加过了。"
+    }
+  }
+}

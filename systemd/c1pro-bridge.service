@@ -12,8 +12,7 @@ Environment=C1PRO_CONFIG_DIR=/var/lib/c1pro-bridge
 StateDirectory=c1pro-bridge
 StateDirectoryMode=0700
 WorkingDirectory=/opt/c1pro-bridge
-# C1PRO_BRIDGE_TOKEN and C1PRO_MATCH are read from /etc/c1pro-bridge/bridge.env.
-ExecStart=/opt/c1pro-bridge/.venv/bin/c1pro-bridge serve --host 0.0.0.0 --port 8787
+ExecStart=/opt/c1pro-bridge/.venv/bin/c1pro-bridge serve
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -24,4 +23,3 @@ ReadWritePaths=/var/lib/c1pro-bridge
 
 [Install]
 WantedBy=multi-user.target
-

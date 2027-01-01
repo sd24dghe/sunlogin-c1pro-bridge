@@ -1,4 +1,4 @@
-# Home Assistant core RESTful Switch: no HACS, no custom component.
+# Zero-install alternative: Home Assistant core RESTful Switch (no custom component).
 # Put the token in secrets.yaml as c1pro_bridge_token.
 switch:
   - platform: rest

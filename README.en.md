@@ -2,115 +2,153 @@
 
 # Sunlogin C1Pro Local Bridge
 
-**Turn a Sunlogin C1Pro smart plug into a local switch that any script or automation system can call.**
+**Turn a Sunlogin C1Pro smart plug into a local switch that any script, HA instance, or MQTT hub can call.**
 
 [简体中文](README.md) | [English](README.en.md)
 
 [![CI](https://github.com/sd24dghe/sunlogin-c1pro-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/sd24dghe/sunlogin-c1pro-bridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/sd24dghe/sunlogin-c1pro-bridge)](https://github.com/sd24dghe/sunlogin-c1pro-bridge/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20ARM64-lightgrey)](#supported-devices-and-limitations)
+[![Docker](https://img.shields.io/badge/ghcr.io-sunlogin--c1pro--bridge-2496ED?logo=docker&logoColor=white)](https://github.com/sd24dghe/sunlogin-c1pro-bridge/pkgs/container/sunlogin-c1pro-bridge)
 
 </div>
 
-> A headless local HTTP bridge and CLI. It handles Sunlogin account login, access-token refresh, QR verification, and plug selection. Your automation only needs `curl`, Home Assistant REST, or a few lines of script.
+> A headless local HTTP bridge, CLI, optional MQTT publisher, and optional Home Assistant integration. It handles Sunlogin login, token refresh, QR verification, device selection, and state confirmation. Your automation only needs `curl`, Home Assistant, MQTT, or a few lines of script.
 
-**Quick links:** [Quick start](#quick-start) · [Home Assistant](#home-assistant-without-hacs) · [HTTP API](#http-api) · [NAS disk power](#nas-disk-power-use-case) · [Security](#security-notes)
+**Quick links:** [One-click install](#one-click-install) · [Multi-account](#login-and-multi-account) · [HTTP API](#http-api) · [Home Assistant](#home-assistant) · [MQTT](#mqtt) · [NAS disk power](#nas-disk-power) · [Security](#security)
 
 ---
 
 ## Why this project exists
 
-The stock firmware of the C1Pro-BLE-V3 does not expose a LAN control port. Control requests go through the Sunlogin cloud. Using that API from a script normally means dealing with account login, expiring tokens, new-device verification, and device selection.
+Stock C1Pro-BLE-V3 firmware has no LAN control port. Control requests go through the Sunlogin cloud. From a script, that means account login, expiring tokens, new-device verification, device selection, and state confirmation.
 
-This project puts that plumbing into a small local daemon:
+This project wraps all of that in a small local daemon:
 
-- Run it on a NAS, an N1/Armbian box, a Raspberry Pi, a router, or a Mac;
-- It logs in to your Sunlogin account and wraps the cloud API as a local REST API;
-- Your scripts, Home Assistant, Node-RED, monitoring system, or cron job talk to `http://127.0.0.1:8787`;
-- No web UI, no database, no extra backend, and no Home Assistant installation required.
+- Runs on a NAS, N1/Armbian box, Raspberry Pi, router, or Mac;
+- Logs in to your Sunlogin account and exposes a local REST API;
+- Optionally publishes state to MQTT with Home Assistant discovery;
+- Ships a small Home Assistant custom integration that discovers every account profile on the bridge;
+- Your scripts, Home Assistant, Node-RED, monitoring, or cron only talk to `http://127.0.0.1:8787`.
 
-The author runs it on a **Phicomm N1 (Armbian, arm64)** to control the power feed of NAS hard disks. This is not an official Oray/Sunlogin product, and it does not bypass Oray's account or device verification.
+The author runs it on a **Phicomm N1 (Armbian, arm64)** to control the power feed of NAS hard disks. This is not an official Oray/Sunlogin product and does not bypass Oray's account or device verification.
 
 ## Where this fits in the ecosystem
 
 Two good projects already cover the Sunlogin ecosystem:
 
-- [cx3Y/sunlogin](https://github.com/cx3Y/sunlogin): a Home Assistant custom integration (HACS) with a configuration flow. Great if you already use HA.
-- [yuan-xin-9997/HomeAssistantControl](https://github.com/yuan-xin-9997/HomeAssistantControl): a Windows/macOS graphical control center that manages Mijia devices and Sunlogin plugs. Closed source, with a trial and license.
+- [cx3Y/sunlogin](https://github.com/cx3Y/sunlogin): a Home Assistant custom integration (HACS) that handles Sunlogin inside HA.
+- [yuan-xin-9997/HomeAssistantControl](https://github.com/yuan-xin-9997/HomeAssistantControl): a closed-source Windows/macOS GUI control center for Mijia devices and Sunlogin plugs.
 
-**If you want a native Home Assistant entity or a desktop GUI, use one of those projects.** This project deliberately occupies a different niche:
+This project occupies a different niche: a **local control plane** rather than just an HA integration or desktop app.
 
 | Project | Form | Best for | Runs on | License |
 | --- | --- | --- | --- | --- |
-| **This project** | CLI + local REST API + systemd / Docker | Scripts, cron, Node-RED, HA REST, custom dashboards, NAS automation | Linux / macOS / ARM64 always-on machines | MIT |
-| [cx3Y/sunlogin](https://github.com/cx3Y/sunlogin) | Home Assistant custom integration (HACS) | People who already use HA and want entities/config flow | Home Assistant | Apache-2.0 |
-| [HomeAssistantControl](https://github.com/yuan-xin-9997/HomeAssistantControl) | Windows/macOS desktop app | People who want a GUI and also manage Mijia devices | Windows / macOS | Proprietary, trial + license |
+| **This project** | CLI + local REST + MQTT + optional HA adapter + systemd/Docker | Scripts, cron, HA, MQTT, Node-RED, custom dashboards, NAS automation | Linux / macOS / ARM64 always-on machines | MIT |
+| [cx3Y/sunlogin](https://github.com/cx3Y/sunlogin) | Home Assistant custom integration (HACS) | People whose only goal is adding an entity inside HA | Home Assistant | Apache-2.0 |
+| [HomeAssistantControl](https://github.com/yuan-xin-9997/HomeAssistantControl) | Windows/macOS desktop app | People who want a GUI and also manage Mijia devices | Windows / macOS | Proprietary |
 
-In short: HA integrations and desktop clients are **user-facing entry points**; this project is a **local automation building block**. It does not bind to Home Assistant and is not trying to replace those projects. You can still use it from HA through the built-in RESTful Switch (see below), or run it on a machine without HA.
+The trade-off:
 
-**One instance controls one selected plug.** If your account has several plugs, run `c1pro-bridge devices` first to list them, then select one with `--match` or `--sn`, or run one instance per plug with separate config directories and ports.
+- **cx3Y/sunlogin** handles Sunlogin login and cloud access inside HA. If you only need an HA entity and do not want to run another service, it may be simpler.
+- **This project** keeps Oray credentials, token refresh, multi-account profiles, MQTT, and CLI in one independent daemon. HA is a thin client. Another system can use the same bridge at the same time.
+- **HomeAssistantControl** is a GUI/commercial product; this project is MIT-licensed, headless, and auditable.
 
 ### What this project deliberately does not do
 
-- It is not a Home Assistant custom component or HACS integration;
-- It has no GUI, remote control center, subscription, or license;
-- It does not reverse engineer the C1Pro-BLE-V3 BLE protocol or claim direct local control of stock firmware;
-- It does not bypass Sunlogin account login, device verification, or access controls.
+- No desktop GUI, remote control center, subscription, or license;
+- No BLE protocol reverse engineering for stock C1Pro-BLE-V3 firmware;
+- No bypass of Sunlogin account login, device verification, or access controls;
+- Home Assistant never receives your Sunlogin password; the HA adapter only stores the local bridge token.
 
 ## Features
 
-- **Local HTTP API**: `GET /status`, `POST /on`, `POST /off`, `GET /devices`;
-- **Home Assistant friendly**: `/switch` supports GET state and POST control, so HA's built-in RESTful Switch works without HACS;
-- **Complete CLI**: `login`, `login-qr`, `serve`, `status`, `on`, `off`, `devices`, `logout`;
-- **Automatic token management**: reuses the access token and refreshes it; QR login fallback for new-device verification;
-- **Device selection**: match by SN, model, or name fragment, or use an exact SN;
-- **Credential storage**: macOS Keychain or a `0600` JSON file on Linux; the bridge itself is protected by a local token;
-- **Built for always-on boxes**: systemd unit, systemd hardening options, environment configuration;
-- **Linux / macOS / ARM64**, verified on Phicomm N1 / Armbian;
-- **Loopback by default**: binding to a LAN address requires a local token;
-- **Does not print raw API responses, account passwords, or tokens**.
+- **Local HTTP API**: `/healthz`, `/health`, `/profiles`, `/status`, `/devices`, `/on`, `/off`, `/switch`;
+- **CLI first**: `login`, `login-qr`, `serve`, `status`, `on`, `off`, `devices`, `logout`;
+- **State cache + optimistic updates**: `POST /on` / `/off` return immediately; a background worker sends the cloud command and polls for confirmation;
+- **Proactive token refresh**: decodes the JWT `exp` and refreshes ahead of expiry; a background worker maintains the session;
+- **Multi-account profiles**: one bridge process can manage several Oray accounts, each with its selected plug;
+- **Optional MQTT**: state publishing, command subscription, and Home Assistant MQTT discovery;
+- **Optional Home Assistant integration**: config flow, automatic profile discovery, one switch per profile;
+- **Home Assistant RESTful Switch**: a YAML-only alternative without custom components;
+- **Credential security**: macOS Keychain or Linux `0600` files; optional local API token; systemd hardening;
+- **One-command installer**: `install.sh` offers pip + systemd or Docker + autostart;
+- **Docker image**: multi-arch `amd64` / `arm64`, published on GHCR;
+- **Linux / macOS / ARM64**: suitable for N1, NAS, Raspberry Pi, and routers.
 
 ## How it works
 
 ```text
-                        your automation
-        ┌───────────────────────────────────────┐
-        │  curl / HA / Node-RED / cron / script │
-        └───────────────────┬───────────────────┘
-                            │ HTTP (loopback or LAN)
-                            ▼
-                 ┌──────────────────────┐
-                 │    c1pro-bridge      │
-                 │  HTTP API + CLI      │
-                 └──────────┬───────────┘
-                            │ HTTPS (Sunlogin cloud API)
-                            ▼
-                 ┌──────────────────────┐
-                 │ Sunlogin cloud       │
-                 └──────────┬───────────┘
-                            │
-                            ▼
-                   ┌──────────────────┐
-                   │  C1Pro smart plug│
-                   └──────────────────┘
+                    your automation
+        ┌────────────────────────────────────────────┐
+        │ curl / HA / MQTT / Node-RED / cron / script │
+        └───────────────┬────────────────────────────┘
+                        │ local HTTP 8787 / MQTT
+                        ▼
+              ┌──────────────────────┐
+              │    c1pro-bridge      │
+              │ CLI + REST + MQTT   │
+              │ state cache/worker   │
+              └──────────┬───────────┘
+                         │ HTTPS (Sunlogin cloud API)
+                         ▼
+                ┌──────────────────┐
+                │ Sunlogin cloud   │
+                └────────┬─────────┘
+                         │
+                         ▼
+                  ┌────────────┐
+                  │ C1Pro plug │
+                  └────────────┘
 ```
 
-Credentials and tokens are stored locally. `/health` does not contact the cloud; `/status`, `/devices`, `/on`, and `/off` call the Sunlogin cloud API in real time, so they add network latency and require internet access.
+The HA adapter and MQTT talk only to the local bridge. Oray credentials and refresh tokens stay on the bridge host. `/healthz` never calls the cloud; `/status`, `/profiles?refresh=1`, `/on`, and `/off` call it as needed.
 
 ## Supported devices and limitations
 
 - Requires **Python 3.10+**; supports Linux and macOS;
 - Verified on **Phicomm N1 / Armbian (arm64)**;
-- Primary verified model: **C1Pro-BLE-V3 with stock firmware**;
-- Other Sunlogin smart plugs may appear in the device list if the cloud reports them with `device_type == "sl_smartplug"`, but they have not been individually verified;
-- Only relay index 0 is controlled (C1Pro is a single-outlet plug); multi-outlet models are not supported yet;
-- The stock C1Pro-BLE-V3 firmware has no usable LAN protocol, so this project **requires the Sunlogin cloud**;
+- Primary verified model: **C1Pro-BLE-V3 (stock firmware, cloud-controlled)**;
+- Other Sunlogin smart plugs may appear in the device list if the cloud reports `device_type == "sl_smartplug"`, but they have not been individually verified;
+- Only relay index 0 is supported (C1Pro is a single-outlet plug); multi-outlet models are not supported yet;
+- Stock C1Pro-BLE-V3 firmware has no usable LAN protocol, so this project **requires the Sunlogin cloud**;
 - No BLE/Wi-Fi local protocol implementation and no offline control;
+- **One profile controls one selected plug.** For several plugs on one Oray account, create multiple profiles (with separate logins) or run multiple instances;
 - Oray's private HTTP API can change at any time;
-- This tool does not safely unmount filesystems. **Do not cut power while disks are mounted or being written**, especially in a NAS.
+- The tool does not safely unmount filesystems. **Do not cut power while disks are mounted or being written**; see [NAS disk power](#nas-disk-power).
 
-## Quick start
+## One-click install
+
+Download the script first so login prompts and token output remain interactive:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/sd24dghe/sunlogin-c1pro-bridge/main/install.sh -o install.sh
+sudo bash install.sh
+```
+
+The script offers **pip + systemd** or **Docker + Compose**, generates the local token, installs autostart, and attempts the Sunlogin login.
+
+Non-interactive examples:
+
+```bash
+sudo bash install.sh --pip --match 1234
+sudo bash install.sh --docker --mqtt-host 192.168.1.10
+sudo bash install.sh --pip --dry-run
+```
+
+The installer:
+
+- Installs missing pip dependencies (on apt-based systems);
+- Writes `/etc/c1pro-bridge/bridge.env` (pip) or `compose.yaml` + `.env` (Docker);
+- Generates and prints the local API token;
+- Attempts `c1pro-bridge login` when an interactive terminal is available (`--no-login` skips it);
+- Configures systemd or Docker Compose autostart;
+- Preserves an existing `bridge.env` / `.env` and token on reruns.
+
+> The script installs the bridge service only. The Home Assistant custom component requires an existing HA installation; install it via HACS or manual copy as described below.
+
+## Install A: pip / single command
 
 ```bash
 git clone https://github.com/sd24dghe/sunlogin-c1pro-bridge.git
@@ -121,82 +159,123 @@ python3 -m venv .venv
 python -m pip install .
 
 c1pro-bridge --version
+c1pro-bridge login --account YOUR_ORAY_ACCOUNT
+c1pro-bridge serve --match 1234
 ```
 
-Log in:
+Or install directly without cloning:
+
+```bash
+python3 -m pip install "git+https://github.com/sd24dghe/sunlogin-c1pro-bridge.git@v1.0.1"
+```
+
+The pip path remains the primary mode. `install.sh --pip` adds a system user, systemd unit, and autostart around the same CLI.
+
+## Install B: Docker
+
+The image is published on the **GitHub Container Registry**:
+
+```bash
+docker pull ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.1
+```
+
+Using the repository [`compose.yaml`](compose.yaml):
+
+```bash
+cp .env.example .env
+# edit .env: set C1PRO_BRIDGE_TOKEN and, with multiple plugs, C1PRO_MATCH
+
+docker compose pull
+docker compose run --rm c1pro-bridge login --account YOUR_ORAY_ACCOUNT
+docker compose up -d
+docker compose logs -f c1pro-bridge
+```
+
+`compose.yaml` uses `network_mode: host` so the LAN API and QR login page are reachable through the host IP. The image supports `linux/amd64` and `linux/arm64` and includes a `/healthz` healthcheck.
+
+For restricted networks, pass a base image mirror to the build:
+
+```bash
+docker compose build --build-arg BASE_IMAGE=YOUR_MIRROR/library/python:3.12-slim
+```
+
+## Login and multi-account
+
+### Single account
 
 ```bash
 c1pro-bridge login --account YOUR_ORAY_ACCOUNT
 ```
 
-The password prompt is hidden. Credentials are saved to the macOS Keychain, or to `${C1PRO_CONFIG_DIR:-~/.config/c1pro-bridge}/credentials.json` on Linux with mode `0600`.
+If Sunlogin requires new-device verification, the command prints `verification=required` and starts a temporary QR page. Scan it with the Sunlogin mobile app. Credentials are stored in the macOS Keychain or in `${C1PRO_CONFIG_DIR:-~/.config/c1pro-bridge}/credentials.json` (`0600`) on Linux.
 
-List the plugs in the account first (this uses the locally stored credentials and works before the bridge is running):
-
-```bash
-c1pro-bridge devices
-```
-
-Then start the bridge for one plug:
-
-```bash
-c1pro-bridge serve --match 1234
-# or by exact serial number
-c1pro-bridge serve --sn YOUR_EXACT_SN
-```
-
-Start the bridge:
-
-```bash
-c1pro-bridge serve --match 1234
-```
-
-It listens on `http://127.0.0.1:8787` by default. In another terminal:
-
-```bash
-curl http://127.0.0.1:8787/health
-curl http://127.0.0.1:8787/status
-curl -X POST http://127.0.0.1:8787/on
-curl -X POST http://127.0.0.1:8787/off
-```
-
-> `on` and `off` change the real plug state. Confirm that you selected the correct device before using them, especially when the plug powers NAS disks.
-
-## Logging in
-
-### Password login
-
-```bash
-c1pro-bridge login --account YOUR_ORAY_ACCOUNT
-```
-
-If Sunlogin requires new-device verification, the command prints `verification=required` and starts a temporary QR page. Scan it with the Sunlogin mobile app. The QR page listens on port `8789` by default (`--qr-port` changes it).
-
-### QR login
+QR login:
 
 ```bash
 c1pro-bridge login-qr
 ```
 
-The command prints a `scan_url` and serves a temporary SVG QR page. Scan it with the Sunlogin mobile app. Use `--no-browser` on headless machines.
-
-### Non-interactive login (optional)
-
-```bash
-export SUNLOGIN_USERNAME='YOUR_ORAY_ACCOUNT'
-export SUNLOGIN_PASSWORD='YOUR_ORAY_PASSWORD'
-c1pro-bridge login
-```
-
-Environment variables take priority over interactive input. They may be visible to the same user or root, so prefer interactive input unless you need automation.
-
-### Logout
+Logout:
 
 ```bash
 c1pro-bridge logout
 ```
 
-Removes locally stored credentials and tokens. It does not affect the Sunlogin account itself.
+### Profiles
+
+One bridge process can manage several Oray accounts via `profiles.json`. Each profile selects one plug (`match` or exact `sn`).
+
+Default location: `$C1PRO_CONFIG_DIR/profiles.json` (under systemd: `/var/lib/c1pro-bridge/profiles.json`). `--profiles-file` / `C1PRO_PROFILES_FILE` overrides it. See [`examples/profiles.example.json`](examples/profiles.example.json):
+
+```json
+{
+  "default": "home",
+  "profiles": [
+    { "name": "home", "match": "1234" },
+    { "name": "office", "sn": "YOUR_EXACT_SERIAL_NUMBER" }
+  ]
+}
+```
+
+Each profile has its own credential directory under `profiles/<name>/` and a namespaced Keychain entry on macOS. Log in separately:
+
+```bash
+c1pro-bridge login --profile home --account ACCOUNT_A
+c1pro-bridge login --profile office --account ACCOUNT_B
+c1pro-bridge devices --profile home
+```
+
+Start the bridge (profiles are auto-discovered):
+
+```bash
+c1pro-bridge serve
+# or explicitly:
+c1pro-bridge serve --profiles-file /var/lib/c1pro-bridge/profiles.json --default-profile home
+```
+
+Use a profile:
+
+```bash
+c1pro-bridge status --profile office
+c1pro-bridge on --profile office
+curl -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" \
+  "http://192.168.1.50:8787/status?profile=office"
+curl -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" \
+  http://192.168.1.50:8787/profiles
+```
+
+- One profile controls one selected plug;
+- Profile names are limited to letters, digits, `_`, `.`, `-` (max 32 characters);
+- A failed profile does not stop other profiles; it stays in an error state and is retried in the background;
+- The HA integration turns every profile in `/profiles` into a switch; MQTT publishes one device per profile.
+
+## Session refresh
+
+- The bridge decodes the access-token JWT `exp`;
+- It refreshes `C1PRO_REFRESH_MARGIN` seconds before expiry (default 600);
+- A background worker checks every two seconds, and each bridge request checks before using the token;
+- If refresh fails, it keeps a still-valid access token and retries after `C1PRO_REFRESH_RETRY_INTERVAL` (default 30s);
+- If the refresh token is also invalid, it falls back to the stored account credentials, optionally with QR verification.
 
 ## Running the bridge
 
@@ -206,106 +285,123 @@ Removes locally stored credentials and tokens. It does not affect the Sunlogin a
 c1pro-bridge serve --match 1234
 ```
 
-Equivalent to:
-
-- Listen on `127.0.0.1:8787`;
-- Select the unique plug whose SN, model, or name contains `1234`;
-- Control it through `/status`, `/on`, and `/off`.
-
-If the account has only one plug, omit `--match` / `--sn`. `C1PRO_MATCH` and `C1PRO_SN` also work as environment variables; CLI arguments take priority.
+If the account has one plug, omit `--match` / `--sn`. `C1PRO_MATCH` / `C1PRO_SN` also work.
 
 ### LAN mode
 
-Binding to a non-loopback address **requires** a local token, otherwise startup fails:
+A token is mandatory when binding to a non-loopback address:
 
 ```bash
 export C1PRO_BRIDGE_TOKEN="$(openssl rand -hex 32)"
 c1pro-bridge serve --host 0.0.0.0 --port 8787 --match 1234
 ```
 
-Send the token with every request:
+Requests carry the token:
 
 ```bash
-curl -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" \
-  http://192.168.1.50:8787/status
-
-curl -X POST -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" \
-  http://192.168.1.50:8787/on
+curl -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" http://192.168.1.50:8787/status
+curl -X POST -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" http://192.168.1.50:8787/on
 ```
 
-The standard Bearer header is also accepted:
+`Authorization: Bearer <token>` is also accepted. `C1PRO_BRIDGE_TOKEN_FILE` reads the token from a file.
 
-```bash
-curl -H "Authorization: Bearer $C1PRO_BRIDGE_TOKEN" \
-  http://192.168.1.50:8787/status
-```
+> Do not expose this plain-HTTP service directly to the internet. Put it behind a TLS reverse proxy if remote access is required.
 
-To keep the token out of the environment, put it in a `0600` file:
+### State cache and optimistic updates
 
-```bash
-export C1PRO_BRIDGE_TOKEN_FILE=/run/secrets/c1pro_bridge_token
-c1pro-bridge serve --host 0.0.0.0 --match 1234
-```
+- `POST /on`, `/off`, and `/switch` return immediately with `state` and `pending: true`; `source` is `optimistic`;
+- A background worker sends the cloud command and polls for confirmation; `source` becomes `confirmed` (or `error` on failure);
+- `/status` uses a short cache (`C1PRO_STATE_CACHE_TTL`, default 5s); add `?fresh=1` to force a cloud query;
+- `GET /profiles?refresh=1` refreshes every profile; the HA adapter uses it;
+- While a command is pending, `/status` returns the optimistic state and `pending: true`.
 
-> Do not expose this plain-HTTP service directly to the internet. Put it behind a TLS reverse proxy and access controls if remote access is required.
+### Health checks
+
+- `GET /healthz`: public, no cloud call, returns the service version; suitable for Docker/systemd probes;
+- `GET /health`: requires the token and returns the default profile's device identity.
 
 ## HTTP API
 
-Except for `/health`, every request requires the token when `C1PRO_BRIDGE_TOKEN` is set. Without a token, the service should only be bound to loopback.
+Except for `/healthz`, every request requires the token when `C1PRO_BRIDGE_TOKEN` is set.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/health` | Health check; returns service version and selected plug; does not call the cloud |
-| `GET` | `/status` | Live relay state of the selected plug |
-| `GET` | `/devices` | List smart plugs in the account; marks the selected one |
-| `POST` | `/on` | Turn the selected plug on |
-| `POST` | `/off` | Turn the selected plug off |
-| `GET` / `POST` | `/switch` | Home Assistant RESTful Switch compatibility: GET returns state, POST body is `on`/`off` |
+| `GET` | `/healthz` | Public liveness probe; no cloud access |
+| `GET` | `/health` | Authenticated default-profile identity |
+| `GET` | `/profiles` | All profiles, devices, auth errors, cached state; `?refresh=1` forces cloud state |
+| `GET` | `/status` | Default profile; supports `?profile=` and `?fresh=1` |
+| `GET` | `/devices` | Plugs in an account; supports `?profile=` |
+| `POST` | `/on` | Returns an optimistic state immediately; supports `?profile=` |
+| `POST` | `/off` | Returns an optimistic state immediately; supports `?profile=` |
+| `GET` / `POST` | `/switch` | HA RESTful Switch compatibility; POST body `on`/`off`; supports `?profile=` |
+
+`POST /switch` accepts plain `on` / `off` (also `1`, `0`, `true`, `false`) or JSON `{"state":"on"}`.
 
 ### Example responses
 
 ```json
-GET /health
-{"ok":true,"service":"c1pro-bridge","version":"0.2.0","device":"C1Pro-BLE-V3","sn_last4":"1234"}
+GET /healthz
+{"ok":true,"service":"c1pro-bridge","version":"1.0.1"}
 
 GET /status
-{"ok":true,"state":"on","device":"C1Pro-BLE-V3","sn_last4":"1234"}
+{"ok":true,"profile":"home","state":"on","device":"C1Pro-BLE-V3","sn_last4":"1234",
+ "pending":false,"cached":true,"source":"cloud","age_ms":412}
 
-GET /devices
-{"ok":true,"selected":{"device":"C1Pro-BLE-V3","sn_last4":"1234"},"devices":[
-  {"sn":"SN...","model":"C1Pro-BLE-V3","name":"NAS disk power","outletcount":1,"selected":true}
+GET /profiles
+{"ok":true,"service":"c1pro-bridge","version":"1.0.1","default":"home","profiles":[
+  {"profile":"home","device":"C1Pro-BLE-V3","name":"NAS disk power","sn":"SN...",
+   "sn_last4":"1234","available":true,"error":"","pending":false,
+   "source":"cloud","state":"on","age_ms":412}
 ]}
+
+POST /on?profile=home
+{"ok":true,"profile":"home","state":"on","device":"C1Pro-BLE-V3","sn_last4":"1234",
+ "pending":true,"cached":true,"source":"optimistic","age_ms":0}
 ```
 
-`POST /switch` accepts plain `on` / `off` (also `1`, `0`, `true`, `false`) or JSON `{"state":"on"}`:
+Errors use `{"ok":false,"error":"..."}`:
 
-```bash
-curl -X POST -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" \
-  --data 'off' http://192.168.1.50:8787/switch
-```
+- `401`: missing/invalid token;
+- `400`: invalid `/switch` body;
+- `404`: unknown path or `profile_not_found`;
+- `502`: cloud request failed, token invalid, or device selection failed.
 
-Errors use the shape `{"ok":false,"error":"..."}`:
+## Home Assistant
 
-- `401`: missing or invalid token;
-- `400`: unrecognized `/switch` body;
-- `404`: unknown path or method mismatch;
-- `502`: Sunlogin cloud request failed, token invalid, or device selection failed.
+**The bridge does not require Home Assistant.** If you do not use HA, skip this section. Use one of the three options below when you want HA switches.
 
-`GET /status` and `GET /switch` call the cloud every time; do not treat them as an instant local state source.
+### Option 1: Native integration (recommended, multi-account)
 
-## Home Assistant without HACS
+The repository includes a thin HA custom integration in [`custom_components/c1pro_bridge`](custom_components/c1pro_bridge). It talks only to the local bridge and never stores Oray credentials.
 
-If you already use [cx3Y/sunlogin](https://github.com/cx3Y/sunlogin), keeping it is fine. If you only want Home Assistant's built-in capabilities, use a **RESTful Switch**:
+**HACS:**
 
-1. Add the bridge token to `secrets.yaml`:
+1. HACS → Integrations → menu → Custom repositories;
+2. Add `https://github.com/sd24dghe/sunlogin-c1pro-bridge` as type **Integration**;
+3. Install **Sunlogin C1Pro Bridge**;
+4. Restart Home Assistant;
+5. Settings → Devices & Services → Add integration → **Sunlogin C1Pro Bridge**;
+6. Enter the bridge URL (for example `http://192.168.1.50:8787`) and local API token.
+
+**Manual:** copy `custom_components/c1pro_bridge` into your HA config directory, restart HA, then add the integration.
+
+The integration:
+
+- Calls `/profiles?refresh=1` and discovers every account profile;
+- Creates one switch per profile;
+- Refreshes every 30 seconds;
+- Controls devices through `/on` / `/off?profile=...`;
+- Falls back to `/health` + `/status` for older 0.2.x bridges.
+
+HA must be able to reach the bridge port. Use the bridge's LAN IP, not `127.0.0.1` (unless HA and the bridge share a network namespace). If `C1PRO_BRIDGE_TOKEN` is set, use the same token.
+
+### Option 2: RESTful Switch (YAML only, no custom component)
 
 ```yaml
-c1pro_bridge_token: "your C1PRO_BRIDGE_TOKEN"
-```
+# secrets.yaml
+c1pro_bridge_token: "YOUR_C1PRO_BRIDGE_TOKEN"
 
-2. Add to `configuration.yaml` (or a package):
-
-```yaml
+# configuration.yaml
 switch:
   - platform: rest
     name: "C1Pro NAS disks"
@@ -322,133 +418,107 @@ switch:
 
 A complete example is in [`examples/home-assistant.yaml`](examples/home-assistant.yaml).
 
-3. Check the configuration and restart Home Assistant. A switch entity appears; its entity ID depends on the name and HA's slug rules.
+- The RESTful Switch controls only the default profile; for multi-account use the native integration, add `?profile=...` to both resources, or use MQTT;
+- RESTful Switch polls `state_resource` at HA's default interval; for a lower/configurable rate, use a `rest` sensor (`scan_interval`) plus `rest_command` and a `template` switch.
 
-Notes:
+### Option 3: MQTT discovery
 
-- `resource` is used for POST `on` / `off` and points to `/switch`;
-- `state_resource` is used for GET state and points to `/status`;
-- If Home Assistant runs in Docker, use the host's LAN address instead of `127.0.0.1` (inside the HA container, `127.0.0.1` is the container itself);
-- Home Assistant must be able to reach port 8787 on the bridge host;
-- This is plain YAML, not a custom component, so HACS is not needed and the bridge does not appear in the HA integrations list;
-- The RESTful Switch polls `state_resource` at HA's default polling interval, and every `/status` call reaches the Sunlogin cloud. If you want a configurable or lower polling rate, use a `rest` sensor (with `scan_interval`) + `rest_command` + a `template` switch instead.
+Enable the bridge's MQTT output; HA's MQTT integration discovers every profile automatically (a configured MQTT broker is required). See below.
 
-## NAS disk power use case
+> Pick one option. Enabling both the native integration and MQTT discovery creates duplicate entities.
 
-This project was originally built for a NAS: the C1Pro controls the power feed of the mechanical disks so they can be powered down when idle.
+## MQTT
+
+Enable:
+
+```bash
+c1pro-bridge serve \
+  --mqtt --mqtt-host 192.168.1.10 --mqtt-port 1883 \
+  --mqtt-username USER --mqtt-password PASS
+```
+
+Or via environment (systemd/Docker friendly):
+
+```bash
+C1PRO_MQTT=1
+C1PRO_MQTT_HOST=192.168.1.10
+C1PRO_MQTT_PORT=1883
+C1PRO_MQTT_USERNAME=USER
+C1PRO_MQTT_PASSWORD=PASS
+C1PRO_MQTT_TOPIC_PREFIX=c1pro-bridge
+```
+
+Behavior:
+
+- State topic: `<topic-prefix>/<profile>_<sn-hash>/state` (`ON` / `OFF`, retained);
+- Command topic: `<topic-prefix>/<profile>_<sn-hash>/set`;
+- Discovery topic: `<discovery-prefix>/switch/c1pro_bridge_<profile>_<sn-hash>/config`;
+- Shared availability topic: `<topic-prefix>/availability`, LWT `offline`;
+- Cloud state is polled every `C1PRO_MQTT_POLL_INTERVAL` (default 30s) and published on change;
+- Supports `--mqtt-tls`, `--mqtt-client-id`, and `--no-mqtt-discovery`.
+
+When running multiple bridge instances, use distinct `C1PRO_MQTT_TOPIC_PREFIX` or `C1PRO_MQTT_CLIENT_ID` values. MQTT commands change real plug state; configure broker authentication and never expose command topics to untrusted devices.
+
+## NAS disk power
+
+The original use case: C1Pro controls the power feed of NAS hard disks so they can be powered down when idle.
 
 > **Warning**
 >
-> This project only controls a socket. It does not manage filesystem safety. Cutting power while a filesystem is mounted or being written can corrupt btrfs/ext4, degrade RAID, or lose data. Before connecting C1Pro to a NAS, confirm which disks it actually powers. If the system disk shares that socket, a remote power-off will take the whole NAS offline.
+> This project only controls a socket. It does not manage filesystem safety. Cutting power while a filesystem is mounted or being written can corrupt btrfs/ext4, degrade RAID, or lose data. Confirm which disks the plug actually powers. If the system disk shares that socket, a remote power-off takes the whole NAS offline.
 
-Recommended safe sequence:
+Recommended sequence:
 
-1. Stop writes to the target disks: backups, rsync, transcoding, downloads, containers, and anything else using them;
-2. Run `sync` so pending writes reach the disks;
-3. Safely unmount the target volumes through the NAS UI or manually (for example `/vol2` and `/vol3`);
-4. Confirm no process holds them, then call `POST /off`;
-5. To restore, call `POST /on` and wait for disks to reappear, RAID/LVM to assemble, and filesystems to mount;
-6. Read a directory or a small file to confirm the volumes are usable, then start dependent services.
+1. Stop writes to the target disks (backups, rsync, transcoding, downloads, containers);
+2. Run `sync`;
+3. Safely unmount the volumes through the NAS UI or manually;
+4. Confirm no process holds them, then `POST /off`;
+5. Restore with `POST /on`, wait for disks, RAID/LVM, and mounts;
+6. Read a directory or small file, then start dependent services.
 
-Do not use this project as a replacement for the NAS's own safe-unmount, sleep, or UPS shutdown features. If the NAS vendor provides disk sleep or safe-eject support, prefer it. This project is for people who know exactly what they are powering and are willing to orchestrate the safe sequence themselves.
+Do not substitute this project for the NAS's safe unmount, sleep, or UPS shutdown features.
 
-## Security notes
+## Security
 
-- **Loopback by default.** Binding to a non-loopback address requires `C1PRO_BRIDGE_TOKEN`; otherwise startup is refused;
-- `C1PRO_BRIDGE_TOKEN` is a **local API token**, not your Sunlogin password. Generate it with `openssl rand -hex 32`;
-- The token travels over plain HTTP. Use it only on a trusted LAN; use a TLS reverse proxy and extra access control for remote access;
-- The Sunlogin account password is stored locally (a `0600` file on Linux, Keychain on macOS) so tokens can be refreshed and the bridge can log in again. Restrict access to the runtime user and host;
-- Run as a dedicated system user (for example `c1pro`) and use the systemd hardening options;
-- Even on loopback, setting `C1PRO_BRIDGE_TOKEN` is recommended: a malicious web page could otherwise send simple POST requests to the loopback address, and the token blocks them;
-- `C1PRO_BRIDGE_TOKEN_FILE` is useful for systemd / Docker secrets so the token does not need to live in an environment variable;
-- This project does not provide TLS, a user system, audit logging, or multi-tenant isolation. Put a reliable reverse proxy in front if remote access is needed.
+- **Loopback by default**; binding to a LAN address requires `C1PRO_BRIDGE_TOKEN`;
+- `/healthz` is public and contains no device data; all other endpoints require the token;
+- `C1PRO_BRIDGE_TOKEN` is a **local API token**, not your Sunlogin password;
+- Token and API traffic are plain HTTP; use only on a trusted LAN, or a TLS reverse proxy with access control;
+- The Sunlogin password is stored locally (Linux `0600` file, macOS Keychain) for token refresh and re-login; profiles have separate credential directories/Keychain namespaces;
+- Run as a dedicated user (`c1pro`) and use the systemd hardening options;
+- The HA adapter needs only the local bridge token; MQTT only talks to the local bridge; neither needs Oray credentials;
+- Secure the MQTT broker: command topics can control the plug.
 
 ## Configuration
 
 | Environment variable | Description |
 | --- | --- |
-| `C1PRO_CONFIG_DIR` | Credential directory; defaults to `~/.config/c1pro-bridge` on Linux |
-| `C1PRO_DISABLE_KEYCHAIN` | Set to `1` to force file storage on macOS (useful for tests) |
-| `C1PRO_BRIDGE_TOKEN` | Local API token; required for a non-loopback bind |
-| `C1PRO_BRIDGE_TOKEN_FILE` | Read the local API token from a file (lower priority than `C1PRO_BRIDGE_TOKEN`) |
-| `C1PRO_HOST` | Default `serve` bind address; defaults to `127.0.0.1` |
-| `C1PRO_PORT` | Default `serve` port; defaults to `8787` |
-| `C1PRO_MATCH` | Plug match fragment (SN / model / name) |
-| `C1PRO_SN` | Exact plug serial number |
-| `SUNLOGIN_USERNAME` | Sunlogin account (pre-filled for login) |
-| `SUNLOGIN_PASSWORD` | Sunlogin password (pre-filled for login; also used by `serve` to re-login) |
-| `SUNLOGIN_TOKEN` | Preload an access token (usually unnecessary) |
-| `SUNLOGIN_REFRESH_TOKEN` | Preload a refresh token (usually unnecessary) |
-| `SUNLOGIN_AUTH_BASE` | Override the login/token endpoint (testing or proxy use) |
-| `SUNLOGIN_PLUG_BASE` | Override the plug endpoint (testing or proxy use) |
-| `SUNLOGIN_QR_BASE` | Override the QR endpoint (testing or proxy use) |
+| `C1PRO_CONFIG_DIR` | Base credential/config directory |
+| `C1PRO_DISABLE_KEYCHAIN` | Set to `1` to force file storage on macOS |
+| `C1PRO_BRIDGE_TOKEN` / `C1PRO_BRIDGE_TOKEN_FILE` | Local API token or a file containing it |
+| `C1PRO_HOST` / `C1PRO_PORT` | `serve` bind address/port (default `127.0.0.1:8787`) |
+| `C1PRO_MATCH` / `C1PRO_SN` | Single-account device selection |
+| `C1PRO_PROFILES_FILE` / `C1PRO_DEFAULT_PROFILE` | Multi-account profiles file/default |
+| `C1PRO_MQTT` / `C1PRO_MQTT_HOST` / `C1PRO_MQTT_PORT` | Enable MQTT and set the broker |
+| `C1PRO_MQTT_USERNAME` / `C1PRO_MQTT_PASSWORD` | MQTT authentication |
+| `C1PRO_MQTT_TOPIC_PREFIX` / `C1PRO_MQTT_DISCOVERY_PREFIX` | MQTT topic/discovery prefixes |
+| `C1PRO_MQTT_DISCOVERY` / `C1PRO_MQTT_TLS` | Discovery toggle / TLS |
+| `C1PRO_MQTT_POLL_INTERVAL` / `C1PRO_MQTT_CLIENT_ID` | Polling interval / client id |
+| `C1PRO_REFRESH_MARGIN` / `C1PRO_REFRESH_RETRY_INTERVAL` | Proactive refresh margin/retry |
+| `C1PRO_STATE_CACHE_TTL` | `/status` cache TTL (default 5s) |
+| `C1PRO_CONFIRM_TIMEOUT` / `C1PRO_CONFIRM_INTERVAL` | Optimistic confirmation timeout/interval |
+| `C1PRO_AUTH_RETRY_INTERVAL` | Login retry interval |
+| `SUNLOGIN_USERNAME` / `SUNLOGIN_PASSWORD` | Preload Sunlogin account credentials |
+| `SUNLOGIN_TOKEN` / `SUNLOGIN_REFRESH_TOKEN` | Preload tokens |
+| `SUNLOGIN_AUTH_BASE` / `SUNLOGIN_PLUG_BASE` / `SUNLOGIN_QR_BASE` | Endpoint overrides |
 
-CLI arguments take priority over environment variables. `C1PRO_MATCH` / `C1PRO_SN` only select a device; they do not modify the Sunlogin account.
+## systemd and Docker
 
-## systemd deployment
+The repository includes [`systemd/c1pro-bridge.service`](systemd/c1pro-bridge.service) and [`systemd/bridge.env.example`](systemd/bridge.env.example). The unit reads host, port, token, match, profiles, and MQTT options from `bridge.env`.
 
-The repository includes [`systemd/c1pro-bridge.service`](systemd/c1pro-bridge.service) and [`systemd/bridge.env.example`](systemd/bridge.env.example).
+Docker deployment uses [`compose.yaml`](compose.yaml) and the GHCR image. The image's default `/healthz` healthcheck uses the public endpoint.
 
-```bash
-# 1. Create a dedicated system user
-id c1pro >/dev/null 2>&1 || \
-  sudo useradd --system --home-dir /var/lib/c1pro-bridge \
-  --shell /usr/sbin/nologin c1pro
-
-# 2. Install the app in its own virtualenv
-sudo git clone https://github.com/sd24dghe/sunlogin-c1pro-bridge.git /opt/c1pro-bridge
-sudo python3 -m venv /opt/c1pro-bridge/.venv
-sudo /opt/c1pro-bridge/.venv/bin/pip install /opt/c1pro-bridge
-
-# 3. Data directory and configuration
-sudo install -d -o c1pro -g c1pro -m 0700 /var/lib/c1pro-bridge
-sudo install -d -m 0755 /etc/c1pro-bridge
-sudo cp /opt/c1pro-bridge/systemd/bridge.env.example /etc/c1pro-bridge/bridge.env
-# Edit bridge.env: set C1PRO_BRIDGE_TOKEN and C1PRO_MATCH
-sudo chmod 600 /etc/c1pro-bridge/bridge.env
-
-# 4. Log in once as the service user
-sudo -u c1pro env C1PRO_CONFIG_DIR=/var/lib/c1pro-bridge \
-  /opt/c1pro-bridge/.venv/bin/c1pro-bridge login --account YOUR_ORAY_ACCOUNT
-
-# 5. Install and start
-sudo cp /opt/c1pro-bridge/systemd/c1pro-bridge.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now c1pro-bridge
-sudo journalctl -u c1pro-bridge -f
-```
-
-`C1PRO_BRIDGE_TOKEN` in `bridge.env` is required for the `0.0.0.0` listener. Startup logs look like:
-
-```text
-listening=http://0.0.0.0:8787 device=C1Pro-BLE-V3 sn=***1234
-```
-
-If a USB or data disk is powered by the C1Pro, verify `status` and `on` / `off` in a controlled window before giving automation control.
-
-## Docker deployment (optional)
-
-Docker is mainly for Linux/NAS environments. The image runs as a non-root user and stores credentials in a named volume.
-
-```bash
-cp .env.example .env
-# Edit .env: set C1PRO_BRIDGE_TOKEN and, with multiple plugs, C1PRO_MATCH
-
-# Log in once; tokens are saved in the c1pro-data volume
-docker compose run --rm c1pro-bridge login --account YOUR_ORAY_ACCOUNT
-
-# Start
-docker compose up -d --build
-docker compose logs -f c1pro-bridge
-```
-
-`compose.yaml` uses `network_mode: host` so the LAN API and QR login page are reachable through the host IP. Docker Desktop for macOS behaves differently; macOS users should use the native Python installation above.
-
-If Docker Hub is difficult to reach, pass a mirror through the `BASE_IMAGE` build argument:
-
-```bash
-docker compose build --build-arg BASE_IMAGE=YOUR_MIRROR/library/python:3.12-slim
-```
+For complete step-by-step commands, see the [Chinese README](README.md) or use `install.sh`, which generates both configurations.
 
 ## Development and tests
 
@@ -457,67 +527,77 @@ python -m pip install .
 python -m unittest discover -s tests -v
 ```
 
-The tests use fake state and a local HTTP server. They never contact a Sunlogin account and never turn real plugs on or off. CI runs on Ubuntu (Python 3.10–3.13) and macOS (Python 3.12).
+Tests use simulated state and local HTTP servers; they never contact a Sunlogin account or toggle a real plug. They cover proactive token refresh, caching, optimistic confirmation, profiles, HTTP endpoints, and MQTT payloads.
 
-```bash
-python -m compileall -q src
-```
+CI runs on Ubuntu (Python 3.10–3.13) and macOS (Python 3.12), validates the HA integration with hassfest, and builds multi-arch Docker images on `v*` tags.
 
 ## FAQ
 
-**Why do I have to scan a QR code?**
+**Do I need Home Assistant?**
 
-That is Sunlogin's new-device verification. This project does not bypass it. If password login reports `new_device_alert` / `token_verify_fail`, the bridge prompts for QR login; scan it with the Sunlogin mobile app.
+No. The bridge, CLI, HTTP API, MQTT, systemd, and Docker work independently. HA is optional and only needed if you want HA switch entities.
 
-**Why is `status` slower than a local switch?**
+**Why did `/on` return before the plug changed?**
 
-The stock C1Pro-BLE-V3 has no LAN control port, so `/status` calls the Sunlogin cloud. `/health` does not call the cloud and is fast, but it does not show the plug state.
+`pending: true` means the background worker is still confirming. Wait for `source: confirmed`, or inspect `/profiles` and the logs.
 
-**What is the difference between `C1PRO_BRIDGE_TOKEN` and the Sunlogin password?**
+**Why is `/status` sometimes cached?**
 
-The first is a local API key that you generate. The second is your Sunlogin account password, stored locally and used by the bridge to obtain/refresh cloud tokens. Do not reuse the same value for both.
+The default cache TTL is 5 seconds. Add `?fresh=1` for a live cloud query; `/profiles?refresh=1` forces all profiles.
 
-**Can one bridge control several plugs?**
+**How do I configure two Oray accounts?**
 
-One instance controls one selected plug. The account may contain several plugs; `c1pro-bridge devices` (no running bridge required) or `GET /devices` on a running bridge lists them. Use `--match` / `--sn` to select one. For several plugs, you can try running one instance per plug with separate `C1PRO_CONFIG_DIR` directories, ports, `--match` values, and separate logins. Whether Sunlogin allows multiple terminals online for one account depends on Oray's policy and is not fully verified by this project.
+Create `profiles.json` with one profile per account and device, then `c1pro-bridge login --profile NAME` for each. The service auto-discovers profiles; the HA integration creates one switch per profile.
 
-**Do C2, P1, P8 and other models work?**
+**One Oray account has several plugs?**
 
-The code lists devices whose `device_type` is `sl_smartplug`, but the implementation is verified on the C1Pro-BLE-V3. Other models depend on whether the cloud exposes the same `get_plug_status` / `set_plug_status` API. Test reports are welcome.
+One profile selects one plug. Create multiple profiles for the same account with different `sn` values (each logs in separately), or run multiple instances. Per-account multi-device management is not implemented yet.
 
-**Will the bridge toggle the plug by itself?**
+**Do other models work?**
 
-No. The bridge has no scheduler and does not change state on its own; it only sends a control request when you call `/on`, `/off`, or `/switch`. `/status` and `/devices` are read-only.
+Devices whose `device_type` is `sl_smartplug` are listed, but the implementation is verified on C1Pro-BLE-V3. Other models depend on the same cloud endpoints.
 
-**Can I expose it to the internet?**
+**Will it toggle by itself?**
 
-Not recommended. It provides plain HTTP without TLS or a user system. Put it behind a trusted reverse proxy with TLS and access control if you need remote access.
+No. The bridge has no scheduler. It only sends control requests when you call `/on`, `/off`, `/switch`, or publish an MQTT command. Read-only endpoints include `/status`, `/profiles`, and `/devices`.
 
-**What if Oray changes the API?**
+**How do I upgrade?**
 
-This is an unofficial project, and private API changes are a known risk. Check login and `/devices`, then open an issue with sanitized error codes. Do not post your account, password, tokens, or full serial numbers.
+```bash
+git pull
+python -m pip install .
+sudo systemctl restart c1pro-bridge
+```
+
+Or rerun `install.sh` (it preserves existing token/config); Docker users run `docker compose pull && docker compose up -d`.
+
+**Where is the Docker image?**
+
+`ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.1` (multi-arch). Build locally from the repository if GHCR is unreachable.
 
 ## Related projects
 
 - [cx3Y/sunlogin](https://github.com/cx3Y/sunlogin): Home Assistant custom integration (HACS);
 - [yuan-xin-9997/HomeAssistantControl](https://github.com/yuan-xin-9997/HomeAssistantControl): Windows/macOS control center for Mijia devices and Sunlogin plugs;
-- [Home Assistant RESTful Switch](https://www.home-assistant.io/integrations/switch.rest/): the HA core integration used by the example above;
-- Sunlogin / Oray: the device and cloud provider (this project is not affiliated).
+- [Home Assistant RESTful Switch](https://www.home-assistant.io/integrations/switch.rest/): the HA core integration used by Option 2;
+- Sunlogin / Oray: the device and cloud provider (not affiliated).
 
 ## Roadmap
 
-- Manage multiple devices / relays in one instance;
-- Optional MQTT integration (not an HA custom component);
+- Multiple devices per account in one profile;
+- MQTT TLS/auth tests and more templates;
 - Verify more Sunlogin smart-plug models;
-- Better CLI localization and diagnostics;
+- More CLI localization and diagnostics;
 - Issues and pull requests are welcome.
 
 ## Disclaimer
 
 This is an unofficial interoperability project and is not affiliated with Sunlogin/Oray. Oray's private HTTP API may change at any time. This project does not provide any way to bypass account verification, device verification, or licensing restrictions.
 
-You are responsible for confirming wiring, target devices, and data safety when controlling real hardware, especially NAS disk power. Data loss, hardware damage, or service interruptions caused by the use of this project are your own responsibility.
+You are responsible for confirming wiring, target devices, and data safety when controlling real hardware, especially NAS disk power.
 
 ## License
 
 [MIT](LICENSE)
+
+See [`CHANGELOG.md`](CHANGELOG.md) for release notes.

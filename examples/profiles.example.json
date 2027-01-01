@@ -1,0 +1,13 @@
+{
+  "default": "home",
+  "profiles": [
+    {
+      "name": "home",
+      "match": "1234"
+    },
+    {
+      "name": "office",
+      "sn": "YOUR_EXACT_SERIAL_NUMBER"
+    }
+  ]
+}

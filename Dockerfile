@@ -22,6 +22,8 @@ USER c1pro
 
 VOLUME ["/var/lib/c1pro-bridge"]
 EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('C1PRO_PORT', '8787') + '/healthz', timeout=4)"]
 
 ENTRYPOINT ["c1pro-bridge"]
 CMD ["serve"]

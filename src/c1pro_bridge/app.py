@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import getpass
 import hashlib
 import hmac
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -18,7 +21,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.2.0"
+from .mqtt_bridge import MqttBridge, MqttConfig
+from .profiles import (
+    ProfileConfigError,
+    load_profiles,
+    profile_config_dir,
+    profile_keychain_namespace,
+    validate_profile_name,
+)
+
+__version__ = "1.0.1"
 
 PLUGIN_SCHEMA = "==smart-plug=="
 APP_ID = "kNUC97u86Zr7mt9xeZVl"
@@ -27,6 +39,38 @@ USER_AGENT = "SLCC/15.3.4 (IOS,appname=sunloginControlClient)"
 CLIENT_SALT = "==SunLogin@2023=="
 LANGUAGE = "zh-Hans_US"
 MAX_OUTPUT = 480
+DEFAULT_PROFILE = "default"
+
+LOGGER = logging.getLogger("c1pro_bridge")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+TOKEN_REFRESH_MARGIN = max(0, _env_int("C1PRO_REFRESH_MARGIN", 600))
+REFRESH_RETRY_INTERVAL = max(0.0, _env_float("C1PRO_REFRESH_RETRY_INTERVAL", 30.0))
+STATE_CACHE_TTL = max(0.0, _env_float("C1PRO_STATE_CACHE_TTL", 5.0))
+CONFIRM_TIMEOUT = max(0.0, _env_float("C1PRO_CONFIRM_TIMEOUT", 15.0))
+CONFIRM_INTERVAL = max(0.1, _env_float("C1PRO_CONFIRM_INTERVAL", 1.0))
+AUTH_RETRY_INTERVAL = max(1.0, _env_float("C1PRO_AUTH_RETRY_INTERVAL", 60.0))
 
 AUTH_BASE = os.environ.get(
     "SUNLOGIN_AUTH_BASE", "https://api-std.sunlogin.oray.com"
@@ -81,6 +125,23 @@ def _read_response(body: bytes) -> dict[str, Any] | None:
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _jwt_expiry(token: str) -> int | None:
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except (ValueError, TypeError, json.JSONDecodeError, binascii.Error):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    exp = payload.get("exp")
+    if isinstance(exp, (int, float)):
+        return int(exp)
+    return None
 
 
 def request_json(
@@ -334,7 +395,10 @@ class CredentialStore:
     }
 
     def __init__(
-        self, config_dir: str | Path | None = None, use_keychain: bool | None = None
+        self,
+        config_dir: str | Path | None = None,
+        use_keychain: bool | None = None,
+        keychain_namespace: str = "",
     ) -> None:
         if config_dir is None:
             config_dir = os.environ.get(
@@ -348,6 +412,15 @@ class CredentialStore:
                 and os.environ.get("C1PRO_DISABLE_KEYCHAIN") != "1"
             )
         self.use_keychain = use_keychain
+        self.keychain_names = {}
+        for key, service in self.KEYCHAIN_NAMES.items():
+            if keychain_namespace:
+                service = service.replace(
+                    "com.c1pro.bridge.",
+                    f"com.c1pro.bridge.{keychain_namespace}.",
+                    1,
+                )
+            self.keychain_names[key] = service
         self._lock = threading.RLock()
 
     def _read_file(self) -> dict[str, str]:
@@ -427,7 +500,7 @@ class CredentialStore:
     def get(self, key: str) -> str:
         with self._lock:
             if self.use_keychain:
-                return self._keychain_get(self.KEYCHAIN_NAMES[key])
+                return self._keychain_get(self.keychain_names[key])
             return str(self._read_file().get(key, ""))
 
     def set(self, key: str, value: str) -> None:
@@ -443,7 +516,7 @@ class CredentialStore:
         with self._lock:
             if self.use_keychain:
                 for key, value in values.items():
-                    service = self.KEYCHAIN_NAMES[key]
+                    service = self.keychain_names[key]
                     if value:
                         self._keychain_set(service, value)
                     else:
@@ -460,7 +533,7 @@ class CredentialStore:
     def delete(self, key: str) -> None:
         with self._lock:
             if self.use_keychain:
-                self._keychain_delete(self.KEYCHAIN_NAMES[key])
+                self._keychain_delete(self.keychain_names[key])
                 return
             data = self._read_file()
             if key in data:
@@ -625,6 +698,11 @@ class BridgeState:
         qr_port: int,
         allow_qr: bool = False,
         require_device: bool = True,
+        profile: str = "default",
+        cache_ttl: float | None = None,
+        confirm_timeout: float | None = None,
+        confirm_interval: float | None = None,
+        allow_prompt: bool = True,
     ) -> None:
         self.store = store
         self.match = match
@@ -633,9 +711,34 @@ class BridgeState:
         self.qr_port = qr_port
         self.allow_qr = allow_qr
         self.require_device = require_device
+        self.allow_prompt = allow_prompt
+        self.profile = profile
         self.token = ""
         self.sn = ""
         self.model = ""
+        self.device_name = ""
+        self.last_error = ""
+        self._state: int | None = None
+        self._confirmed_state: int | None = None
+        self._state_updated = 0.0
+        self._pending = False
+        self._desired: int | None = None
+        self._state_source = "unknown"
+        self._state_event = threading.Event()
+        self._cache_ttl = (
+            STATE_CACHE_TTL if cache_ttl is None else max(0.0, cache_ttl)
+        )
+        self._confirm_timeout = (
+            CONFIRM_TIMEOUT if confirm_timeout is None else max(0.0, confirm_timeout)
+        )
+        self._confirm_interval = (
+            CONFIRM_INTERVAL
+            if confirm_interval is None
+            else max(0.1, confirm_interval)
+        )
+        self._auth_retry_interval = AUTH_RETRY_INTERVAL
+        self._last_auth_attempt = 0.0
+        self._last_refresh_attempt = 0.0
         self._lock = threading.RLock()
 
     def _get_credential(self, key: str, env_name: str = "") -> str:
@@ -648,7 +751,7 @@ class BridgeState:
         password = os.environ.get("SUNLOGIN_PASSWORD") or self.store.get("password")
         if username and password:
             return username, password
-        if sys.stdin.isatty():
+        if self.allow_prompt and sys.stdin.isatty():
             username = username or input("Sunlogin account: ").strip()
             password = password or getpass.getpass("Sunlogin password: ")
             if username and password:
@@ -668,6 +771,9 @@ class BridgeState:
             or device.get("name")
             or "C1Pro"
         )[:64]
+        self.device_name = str(
+            device.get("name") or device.get("device_name") or ""
+        )[:128]
 
     def _save_tokens(self, tokens: dict[str, str]) -> None:
         self.store.update(
@@ -689,49 +795,115 @@ class BridgeState:
             )
         raise exc
 
+    def _needs_refresh(self, token: str) -> bool:
+        exp = _jwt_expiry(token)
+        if exp is None:
+            return False
+        return time.time() >= exp - TOKEN_REFRESH_MARGIN
+
+    def _token_expired(self, token: str) -> bool:
+        exp = _jwt_expiry(token)
+        return exp is not None and time.time() >= exp
+
+    def _refresh_if_due_locked(self) -> bool:
+        if self._last_refresh_attempt and (
+            time.monotonic() - self._last_refresh_attempt < REFRESH_RETRY_INTERVAL
+        ):
+            return False
+        access = self.token or self._get_credential(
+            "access_token", "SUNLOGIN_TOKEN"
+        )
+        if not access or not self._needs_refresh(access):
+            return False
+        refresh = self._get_credential("refresh_token", "SUNLOGIN_REFRESH_TOKEN")
+        if not refresh:
+            return False
+        self._last_refresh_attempt = time.monotonic()
+        try:
+            tokens = refresh_tokens(access, refresh, self.timeout)
+        except ControlError:
+            return False
+        self.token = tokens["access_token"]
+        self._save_tokens(tokens)
+        return True
+
     def authenticate(self, force_refresh: bool = False) -> None:
         with self._lock:
             self._authenticate(force_refresh)
 
     def _authenticate(self, force_refresh: bool = False) -> None:
-        access = self._get_credential("access_token", "SUNLOGIN_TOKEN")
-
-        if access and not force_refresh:
-            try:
-                devices = smartplugs(access, self.timeout)
-            except ControlError:
-                devices = None
-            if devices is not None:
-                self.token = access
-                if self.require_device:
-                    self._apply_device(devices)
-                return
-
-        refresh = self._get_credential("refresh_token", "SUNLOGIN_REFRESH_TOKEN")
-        if access and refresh:
-            try:
-                tokens = refresh_tokens(access, refresh, self.timeout)
-                access = tokens["access_token"]
-                self.token = access
-                devices = smartplugs(access, self.timeout)
-                if self.require_device:
-                    self._apply_device(devices)
-                self._save_tokens(tokens)
-                return
-            except ControlError:
-                pass
-
-        username, password = self._ensure_password_credentials()
         try:
-            tokens = login_tokens(username, password, self.timeout)
+            if not force_refresh:
+                self._refresh_if_due_locked()
+            access = self._get_credential("access_token", "SUNLOGIN_TOKEN")
+
+            if access and not force_refresh and not self._token_expired(access):
+                try:
+                    devices = smartplugs(access, self.timeout)
+                except ControlError:
+                    devices = None
+                if devices is not None:
+                    self.token = access
+                    if self.require_device:
+                        self._apply_device(devices)
+                    self.last_error = ""
+                    return
+
+            refresh = self._get_credential(
+                "refresh_token", "SUNLOGIN_REFRESH_TOKEN"
+            )
+            if access and refresh:
+                try:
+                    tokens = refresh_tokens(access, refresh, self.timeout)
+                    access = tokens["access_token"]
+                    self.token = access
+                    devices = smartplugs(access, self.timeout)
+                    if self.require_device:
+                        self._apply_device(devices)
+                    self._save_tokens(tokens)
+                    self.last_error = ""
+                    return
+                except ControlError:
+                    pass
+
+            username, password = self._ensure_password_credentials()
+            try:
+                tokens = login_tokens(username, password, self.timeout)
+            except ControlError as exc:
+                raise self._qr_or_raise(exc)
+            access = tokens["access_token"]
+            self.token = access
+            devices = smartplugs(access, self.timeout)
+            if self.require_device:
+                self._apply_device(devices)
+            self._save_tokens(tokens)
+            self.last_error = ""
         except ControlError as exc:
-            raise self._qr_or_raise(exc)
-        access = tokens["access_token"]
-        self.token = access
-        devices = smartplugs(access, self.timeout)
-        if self.require_device:
-            self._apply_device(devices)
-        self._save_tokens(tokens)
+            self.last_error = str(exc)
+            raise
+
+    def maintain(self) -> None:
+        need_auth = False
+        with self._lock:
+            if not self.token or not self.sn:
+                now = time.monotonic()
+                if now - self._last_auth_attempt >= self._auth_retry_interval:
+                    self._last_auth_attempt = now
+                    need_auth = True
+            else:
+                self._refresh_if_due_locked()
+                if self._token_expired(self.token):
+                    now = time.monotonic()
+                    if now - self._last_auth_attempt >= self._auth_retry_interval:
+                        self._last_auth_attempt = now
+                        need_auth = True
+        if need_auth:
+            try:
+                self.authenticate()
+            except ControlError as exc:
+                self.last_error = str(exc)
+            else:
+                self.last_error = ""
 
     def _request(
         self, api_name: str, extra: dict[str, Any] | None = None
@@ -742,8 +914,10 @@ class BridgeState:
     def _request_locked(
         self, api_name: str, extra: dict[str, Any] | None = None
     ) -> tuple[bool, dict[str, Any] | None, str]:
-        if not self.token:
+        if not self.token or (self.require_device and not self.sn):
             self.authenticate()
+        else:
+            self._refresh_if_due_locked()
         ok, data, error = plug_request(
             self.token, self.sn, api_name, self.timeout, extra
         )
@@ -754,7 +928,7 @@ class BridgeState:
         self.authenticate(force_refresh=True)
         return plug_request(self.token, self.sn, api_name, self.timeout, extra)
 
-    def status(self) -> int:
+    def _read_cloud_state_locked(self) -> int:
         ok, data, error = self._request("get_plug_status")
         if not ok or data is None:
             raise ControlError(response_message(ok, data, error))
@@ -762,6 +936,65 @@ class BridgeState:
         if state is None:
             raise ControlError(error_from(data, "status_unknown"))
         return state
+
+    def _current_state_locked(self) -> tuple[int | None, dict[str, Any]]:
+        now = time.monotonic()
+        if self._state is None:
+            return None, {
+                "cached": False,
+                "pending": self._pending,
+                "age_ms": 0,
+                "source": self._state_source,
+            }
+        return self._state, {
+            "cached": True,
+            "pending": self._pending,
+            "age_ms": int(max(0.0, now - self._state_updated) * 1000),
+            "source": self._state_source,
+        }
+
+    def current_state(self) -> tuple[int | None, dict[str, Any]]:
+        with self._lock:
+            return self._current_state_locked()
+
+    def poll_status(self, force: bool = False) -> tuple[int, dict[str, Any]]:
+        with self._lock:
+            now = time.monotonic()
+            if self._pending and self._state is not None:
+                return self._state, {
+                    "cached": True,
+                    "pending": True,
+                    "age_ms": int(max(0.0, now - self._state_updated) * 1000),
+                    "source": self._state_source,
+                }
+            if (
+                not force
+                and self._state is not None
+                and now - self._state_updated < self._cache_ttl
+            ):
+                return self._state, {
+                    "cached": True,
+                    "pending": False,
+                    "age_ms": int(max(0.0, now - self._state_updated) * 1000),
+                    "source": self._state_source,
+                }
+            value = self._read_cloud_state_locked()
+            self._confirmed_state = value
+            self._state = value
+            self._state_updated = time.monotonic()
+            self._state_source = "cloud"
+            self._pending = False
+            self._desired = None
+            self._last_error = ""
+            return value, {
+                "cached": False,
+                "pending": False,
+                "age_ms": 0,
+                "source": "cloud",
+            }
+
+    def status(self, force: bool = False) -> int:
+        return self.poll_status(force=force)[0]
 
     def set_state(self, value: int) -> None:
         ok, data, error = self._request(
@@ -772,10 +1005,87 @@ class BridgeState:
         if "result" in data and bool(data["result"]):
             raise ControlError(error_from(data, "set_failed"))
 
+    def request_state(self, value: int) -> tuple[int, dict[str, Any]]:
+        if value not in (0, 1):
+            raise ControlError("invalid_state")
+        with self._lock:
+            if self._state is not None and not self._pending:
+                self._confirmed_state = self._state
+            self._state = value
+            self._desired = value
+            self._pending = True
+            self._state_source = "optimistic"
+            self._state_updated = time.monotonic()
+            self._last_error = ""
+            self._state_event.set()
+            return self._current_state_locked()
+
+    def process_pending_command(self) -> None:
+        with self._lock:
+            if not self._pending or self._desired is None:
+                return
+            target = self._desired
+        try:
+            ok, data, error = self._request(
+                "set_plug_status", {"index": 0, "status": target}
+            )
+            if not ok or data is None:
+                raise ControlError(response_message(ok, data, error))
+            if "result" in data and bool(data["result"]):
+                raise ControlError(error_from(data, "set_failed"))
+        except ControlError as exc:
+            with self._lock:
+                if self._desired == target:
+                    self._pending = False
+                    self._state = self._confirmed_state
+                    self._state_updated = time.monotonic()
+                    self._state_source = "error"
+                    self._last_error = str(exc)
+            return
+
+        last: int | None = None
+        last_error = ""
+        deadline = time.monotonic() + self._confirm_timeout
+        while True:
+            with self._lock:
+                if self._desired != target:
+                    return
+            try:
+                last = self._read_cloud_state_locked()
+            except ControlError as exc:
+                last_error = str(exc)
+            else:
+                if last == target:
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(self._confirm_interval)
+
+        with self._lock:
+            if self._desired != target:
+                return
+            self._pending = False
+            if last is not None:
+                self._state = last
+                self._confirmed_state = last
+                self._state_source = "confirmed" if last == target else "cloud"
+                self._state_updated = time.monotonic()
+                if last == target:
+                    self._last_error = ""
+                else:
+                    self._last_error = "state_not_confirmed"
+            else:
+                self._state = self._confirmed_state
+                self._state_updated = time.monotonic()
+                self._state_source = "error"
+                self._last_error = last_error or "confirm_timeout"
+
     def devices(self) -> list[dict[str, Any]]:
         with self._lock:
             if not self.token:
                 self.authenticate()
+            else:
+                self._refresh_if_due_locked()
             try:
                 raw_devices = smartplugs(self.token, self.timeout)
             except ControlError:
@@ -805,9 +1115,78 @@ class BridgeState:
             return summaries
 
     @property
+    def pending(self) -> bool:
+        with self._lock:
+            return self._pending
+
+    def profile_info(self) -> dict[str, Any]:
+        with self._lock:
+            info: dict[str, Any] = {
+                "profile": self.profile,
+                "device": self.model,
+                "name": self.device_name,
+                "sn": self.sn,
+                "sn_last4": self.sn[-4:],
+                "available": bool(self.sn),
+                "error": self.last_error,
+                "pending": self._pending,
+                "source": self._state_source,
+            }
+            if self._state is None:
+                info["state"] = "unknown"
+                info["age_ms"] = 0
+            else:
+                info["state"] = "on" if self._state else "off"
+                info["age_ms"] = int(
+                    max(0.0, time.monotonic() - self._state_updated) * 1000
+                )
+            return info
+
+    @property
     def identity(self) -> dict[str, str]:
         with self._lock:
             return {"device": self.model, "sn_last4": self.sn[-4:]}
+
+
+class BridgePool:
+    """One or more BridgeState objects addressable by profile name."""
+
+    def __init__(self, states: dict[str, BridgeState], default: str) -> None:
+        if not states:
+            raise ControlError("no_profiles")
+        if default not in states:
+            raise ControlError("default_profile_not_found")
+        self.states = states
+        self.default = default
+
+    def get(self, name: str | None = None) -> BridgeState:
+        if not name:
+            name = self.default
+        state = self.states.get(name)
+        if state is None:
+            raise ControlError("profile_not_found")
+        return state
+
+    def all_states(self) -> list[BridgeState]:
+        return list(self.states.values())
+
+    def profile_infos(self, refresh: bool = False) -> list[dict[str, Any]]:
+        infos: list[dict[str, Any]] = []
+        for state in self.all_states():
+            info = state.profile_info()
+            if refresh and state.sn:
+                try:
+                    value, meta = state.poll_status(force=True)
+                except ControlError as exc:
+                    info["state"] = "unknown"
+                    info["error"] = str(exc)
+                else:
+                    info["state"] = "on" if value else "off"
+                    info["pending"] = bool(meta.get("pending"))
+                    info["source"] = str(meta.get("source", ""))
+                    info["error"] = ""
+            infos.append(info)
+        return infos
 
 
 def _auth_error(data: dict[str, Any] | None, error: str) -> bool:
@@ -818,7 +1197,7 @@ def _auth_error(data: dict[str, Any] | None, error: str) -> bool:
     )
 
 
-def _bridge_handler(state: BridgeState, auth_token: str):
+def _bridge_handler(pool: BridgePool, auth_token: str):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"C1ProBridge/{__version__}"
 
@@ -849,39 +1228,96 @@ def _bridge_handler(state: BridgeState, auth_token: str):
         def route(self) -> str:
             return urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
 
+        def query(self) -> dict[str, list[str]]:
+            return urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+
+        def profile(self) -> str | None:
+            values = self.query().get("profile")
+            return values[0] if values else None
+
+        def fresh(self) -> bool:
+            query = self.query()
+            values = query.get("fresh") or query.get("refresh")
+            if not values:
+                return False
+            return values[0].strip().lower() in ("1", "true", "yes", "on")
+
+        def state_payload(
+            self, state: BridgeState, value: int, meta: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {
+                "ok": True,
+                "profile": state.profile,
+                "state": "on" if value else "off",
+                **state.identity,
+                "pending": bool(meta.get("pending")),
+                "cached": bool(meta.get("cached")),
+                "source": str(meta.get("source", "")),
+                "age_ms": int(meta.get("age_ms", 0)),
+            }
+
+        def failure(self, exc: ControlError) -> None:
+            message = str(exc)
+            status = 502
+            if "profile_not_found" in message:
+                status = 404
+            elif "profile_unavailable" in message:
+                status = 503
+            self.send_json(status, {"ok": False, "error": message[:160]})
+
         def do_GET(self) -> None:
+            route = self.route()
+            if route == "/healthz":
+                self.send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "service": "c1pro-bridge",
+                        "version": __version__,
+                    },
+                )
+                return
             if not self.authorized():
                 self.send_json(401, {"ok": False, "error": "unauthorized"})
                 return
-            route = self.route()
             try:
                 if route in ("/", "/health"):
+                    state = pool.get(self.profile())
                     self.send_json(
                         200,
                         {
                             "ok": True,
                             "service": "c1pro-bridge",
                             "version": __version__,
+                            "profile": state.profile,
                             **state.identity,
+                        },
+                    )
+                    return
+                if route == "/profiles":
+                    self.send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "service": "c1pro-bridge",
+                            "version": __version__,
+                            "default": pool.default,
+                            "profiles": pool.profile_infos(refresh=self.fresh()),
                         },
                     )
                     return
                 if route in ("/status", "/switch"):
-                    current = state.status()
-                    self.send_json(
-                        200,
-                        {
-                            "ok": True,
-                            "state": "on" if current else "off",
-                            **state.identity,
-                        },
-                    )
+                    state = pool.get(self.profile())
+                    current, meta = state.poll_status(force=self.fresh())
+                    self.send_json(200, self.state_payload(state, current, meta))
                     return
                 if route == "/devices":
+                    state = pool.get(self.profile())
                     self.send_json(
                         200,
                         {
                             "ok": True,
+                            "profile": state.profile,
                             "selected": state.identity,
                             "devices": state.devices(),
                         },
@@ -889,7 +1325,7 @@ def _bridge_handler(state: BridgeState, auth_token: str):
                     return
                 self.send_json(404, {"ok": False, "error": "not_found"})
             except ControlError as exc:
-                self.send_json(502, {"ok": False, "error": str(exc)[:160]})
+                self.failure(exc)
 
         def switch_body(self) -> str | None:
             try:
@@ -935,19 +1371,212 @@ def _bridge_handler(state: BridgeState, auth_token: str):
                     return
                 target = 1 if route == "/on" else 0
             try:
-                state.set_state(target)
-                self.send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "state": "on" if target else "off",
-                        **state.identity,
-                    },
-                )
+                state = pool.get(self.profile())
+                value, meta = state.request_state(target)
+                self.send_json(200, self.state_payload(state, value, meta))
             except ControlError as exc:
-                self.send_json(502, {"ok": False, "error": str(exc)[:160]})
+                self.failure(exc)
 
     return Handler
+
+
+def _config_base_dir(config_dir: str | None) -> Path:
+    if config_dir:
+        return Path(config_dir).expanduser()
+    return Path(
+        os.environ.get(
+            "C1PRO_CONFIG_DIR", str(Path.home() / ".config" / "c1pro-bridge")
+        )
+    ).expanduser()
+
+
+def _build_bridge_pool(args: Any) -> BridgePool:
+    base = _config_base_dir(getattr(args, "config_dir", None))
+    profiles_file = getattr(args, "profiles_file", None) or os.environ.get(
+        "C1PRO_PROFILES_FILE"
+    )
+    if not profiles_file:
+        candidate = base / "profiles.json"
+        if candidate.is_file():
+            profiles_file = str(candidate)
+
+    if profiles_file:
+        if getattr(args, "match", None) or getattr(args, "sn", None):
+            raise ProfileConfigError(
+                "--match/--sn cannot be combined with a profiles file"
+            )
+        config = load_profiles(profiles_file)
+        default = (
+            getattr(args, "default_profile", None)
+            or os.environ.get("C1PRO_DEFAULT_PROFILE")
+            or config.default
+        )
+        names = {profile.name for profile in config.profiles}
+        if default not in names:
+            raise ProfileConfigError(f"default profile not found: {default}")
+        states: dict[str, BridgeState] = {}
+        for profile in config.profiles:
+            store = CredentialStore(
+                str(profile_config_dir(base, profile.name)),
+                keychain_namespace=profile_keychain_namespace(profile.name),
+            )
+            state = BridgeState(
+                store,
+                match=profile.match,
+                sn=profile.sn,
+                timeout=args.timeout,
+                qr_port=args.qr_port,
+                allow_qr=args.qr_on_alert,
+                profile=profile.name,
+                allow_prompt=False,
+            )
+            try:
+                state.authenticate()
+            except ControlError as exc:
+                state.last_error = str(exc)
+            states[profile.name] = state
+        return BridgePool(states, default)
+
+    match = getattr(args, "match", None) or os.environ.get("C1PRO_MATCH") or None
+    sn = getattr(args, "sn", None) or os.environ.get("C1PRO_SN") or None
+    state = BridgeState(
+        CredentialStore(str(base)),
+        match=match,
+        sn=sn,
+        timeout=args.timeout,
+        qr_port=args.qr_port,
+        allow_qr=args.qr_on_alert,
+        profile=DEFAULT_PROFILE,
+        allow_prompt=False,
+    )
+    state.authenticate()
+    return BridgePool({DEFAULT_PROFILE: state}, DEFAULT_PROFILE)
+
+
+def _store_for_profile(
+    config_dir: str | None, profile: str | None
+) -> CredentialStore:
+    base = _config_base_dir(config_dir)
+    if not profile:
+        return CredentialStore(str(base))
+    validate_profile_name(profile)
+    return CredentialStore(
+        str(profile_config_dir(base, profile)),
+        keychain_namespace=profile_keychain_namespace(profile),
+    )
+
+
+def _start_mqtt(pool: BridgePool, args: Any) -> Any:
+    enabled = bool(getattr(args, "mqtt", False)) or _env_bool("C1PRO_MQTT", False)
+    if not enabled:
+        return None
+    try:
+        host = (
+            getattr(args, "mqtt_host", None)
+            or os.environ.get("C1PRO_MQTT_HOST")
+            or "127.0.0.1"
+        )
+        port = getattr(args, "mqtt_port", None)
+        if port is None:
+            port = int(os.environ.get("C1PRO_MQTT_PORT") or 1883)
+        username = (
+            getattr(args, "mqtt_username", None)
+            or os.environ.get("C1PRO_MQTT_USERNAME")
+            or ""
+        )
+        password = (
+            getattr(args, "mqtt_password", None)
+            or os.environ.get("C1PRO_MQTT_PASSWORD")
+            or ""
+        )
+        topic_prefix = (
+            getattr(args, "mqtt_topic_prefix", None)
+            or os.environ.get("C1PRO_MQTT_TOPIC_PREFIX")
+            or "c1pro-bridge"
+        )
+        discovery_prefix = (
+            getattr(args, "mqtt_discovery_prefix", None)
+            or os.environ.get("C1PRO_MQTT_DISCOVERY_PREFIX")
+            or "homeassistant"
+        )
+        discovery = getattr(args, "mqtt_discovery", None)
+        if discovery is None:
+            discovery = _env_bool("C1PRO_MQTT_DISCOVERY", True)
+        tls = bool(
+            getattr(args, "mqtt_tls", False)
+            or _env_bool("C1PRO_MQTT_TLS", False)
+        )
+        poll_interval = getattr(args, "mqtt_poll_interval", None)
+        if poll_interval is None:
+            poll_interval = float(
+                os.environ.get("C1PRO_MQTT_POLL_INTERVAL") or 30
+            )
+        client_id = (
+            getattr(args, "mqtt_client_id", None)
+            or os.environ.get("C1PRO_MQTT_CLIENT_ID")
+            or ""
+        )
+        config = MqttConfig(
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            topic_prefix=topic_prefix,
+            discovery_prefix=discovery_prefix,
+            discovery=discovery,
+            tls=tls,
+            poll_interval=max(1.0, poll_interval),
+            client_id=client_id,
+            bridge_version=__version__,
+        )
+        manager = MqttBridge(pool, config)
+        manager.start()
+        print(
+            f"mqtt=enable host={host}:{port} "
+            f"prefix={config.topic_prefix} discovery={int(config.discovery)}",
+            flush=True,
+        )
+        return manager
+    except Exception as exc:
+        print(f"error=mqtt:{exc}"[:MAX_OUTPUT])
+        return None
+
+
+def _state_worker(
+    state: BridgeState, stop_event: threading.Event, mqtt: Any = None
+) -> None:
+    while not stop_event.is_set():
+        state._state_event.wait(timeout=2.0)
+        state._state_event.clear()
+        try:
+            state.process_pending_command()
+        except Exception:
+            LOGGER.exception("command worker failed for profile %s", state.profile)
+        try:
+            state.maintain()
+        except Exception:
+            LOGGER.exception("token maintenance failed for profile %s", state.profile)
+        if mqtt is not None:
+            try:
+                mqtt.publish_if_changed(state)
+            except Exception:
+                LOGGER.exception("mqtt publish failed for profile %s", state.profile)
+
+
+def _start_workers(
+    pool: BridgePool, stop_event: threading.Event, mqtt: Any = None
+) -> list[threading.Thread]:
+    threads: list[threading.Thread] = []
+    for state in pool.all_states():
+        thread = threading.Thread(
+            target=_state_worker,
+            args=(state, stop_event, mqtt),
+            name=f"c1pro-worker-{state.profile}",
+            daemon=True,
+        )
+        thread.start()
+        threads.append(thread)
+    return threads
 
 
 def serve(args: Any) -> int:
@@ -957,51 +1586,76 @@ def serve(args: Any) -> int:
         if args.port is not None
         else int(os.environ.get("C1PRO_PORT") or 8787)
     )
-    match = args.match or os.environ.get("C1PRO_MATCH") or None
-    sn = args.sn or os.environ.get("C1PRO_SN") or None
     token = _bridge_token()
     if host not in ("127.0.0.1", "localhost", "::1") and not token:
         print("error=set_C1PRO_BRIDGE_TOKEN_or_FILE_before_LAN_bind")
         return 2
-    store = CredentialStore(args.config_dir)
-    state = BridgeState(
-        store,
-        match=match,
-        sn=sn,
-        timeout=args.timeout,
-        qr_port=args.qr_port,
-        allow_qr=args.qr_on_alert,
-    )
     try:
-        state.authenticate()
+        pool = _build_bridge_pool(args)
+    except ProfileConfigError as exc:
+        print(f"error={exc}"[:MAX_OUTPUT])
+        return 2
     except ControlError as exc:
         print(f"error={exc}"[:MAX_OUTPUT])
         return 1
 
     try:
-        server = ThreadingHTTPServer((host, port), _bridge_handler(state, token))
+        server = ThreadingHTTPServer((host, port), _bridge_handler(pool, token))
     except OSError as exc:
         print(f"error=bind_failed:{exc}"[:MAX_OUTPUT])
         return 2
-    identity = state.identity
     actual_port = server.server_address[1]
-    message = (
-        f"listening=http://{host}:{actual_port} "
-        f"device={identity['device']} sn=***{identity['sn_last4']}"
-    )
+    multi = len(pool.states) > 1
+    if multi:
+        message = (
+            f"listening=http://{host}:{actual_port} "
+            f"profiles={len(pool.states)} default={pool.default}"
+        )
+    else:
+        identity = pool.get().identity
+        message = (
+            f"listening=http://{host}:{actual_port} "
+            f"device={identity['device']} sn=***{identity['sn_last4']}"
+        )
     if not token:
         message += " auth=none"
     print(message[:MAX_OUTPUT], flush=True)
+    if multi:
+        for name, state in pool.states.items():
+            info = state.identity
+            if state.sn:
+                print(
+                    f"profile={name} device={info['device']} "
+                    f"sn=***{info['sn_last4']}"
+                )
+            else:
+                print(f"profile={name} error={state.last_error}"[:MAX_OUTPUT])
+
+    stop_event = threading.Event()
+    mqtt_manager = _start_mqtt(pool, args)
+    workers = _start_workers(pool, stop_event, mqtt_manager)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
+        if mqtt_manager is not None:
+            try:
+                mqtt_manager.stop()
+            except Exception:
+                LOGGER.exception("failed to stop MQTT client")
         server.server_close()
+        for worker in workers:
+            worker.join(timeout=5)
     return 0
 
 
 def _bridge_http(args: Any, method: str, route: str) -> tuple[int, dict[str, Any]]:
+    profile = getattr(args, "profile", None)
+    if profile:
+        separator = "&" if "?" in route else "?"
+        route = f"{route}{separator}profile={urllib.parse.quote(profile, safe='')}"
     url = args.url.rstrip("/") + route
     headers = {}
     token = getattr(args, "token", "") or _bridge_token()
@@ -1037,7 +1691,13 @@ def _http_client(args: Any, method: str, route: str) -> int:
 
 
 def cmd_devices(args: Any) -> int:
-    store = CredentialStore(args.config_dir)
+    try:
+        store = _store_for_profile(
+            args.config_dir, getattr(args, "profile", None)
+        )
+    except ProfileConfigError as exc:
+        print(f"error={exc}"[:MAX_OUTPUT])
+        return 2
     state = BridgeState(
         store,
         match=None,
@@ -1046,6 +1706,7 @@ def cmd_devices(args: Any) -> int:
         qr_port=8789,
         allow_qr=False,
         require_device=False,
+        profile=getattr(args, "profile", None) or DEFAULT_PROFILE,
     )
     try:
         devices = state.devices()
@@ -1066,7 +1727,13 @@ def cmd_devices(args: Any) -> int:
 
 
 def cmd_login(args: Any) -> int:
-    store = CredentialStore(args.config_dir)
+    try:
+        store = _store_for_profile(
+            args.config_dir, getattr(args, "profile", None)
+        )
+    except ProfileConfigError as exc:
+        print(f"error={exc}"[:MAX_OUTPUT])
+        return 2
     account = (
         args.account
         or os.environ.get("SUNLOGIN_USERNAME")
@@ -1098,7 +1765,13 @@ def cmd_login(args: Any) -> int:
 
 
 def cmd_login_qr(args: Any) -> int:
-    store = CredentialStore(args.config_dir)
+    try:
+        store = _store_for_profile(
+            args.config_dir, getattr(args, "profile", None)
+        )
+    except ProfileConfigError as exc:
+        print(f"error={exc}"[:MAX_OUTPUT])
+        return 2
     try:
         run_qr_login(
             store,
@@ -1115,7 +1788,14 @@ def cmd_login_qr(args: Any) -> int:
 
 
 def cmd_logout(args: Any) -> int:
-    CredentialStore(args.config_dir).clear()
+    try:
+        store = _store_for_profile(
+            args.config_dir, getattr(args, "profile", None)
+        )
+    except ProfileConfigError as exc:
+        print(f"error={exc}"[:MAX_OUTPUT])
+        return 2
+    store.clear()
     print("logged_out=1")
     return 0
 

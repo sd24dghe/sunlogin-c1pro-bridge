@@ -12,3 +12,4 @@ build
 .env
 tests
 *.md.bak
+custom_components
