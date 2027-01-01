@@ -5,6 +5,7 @@ import sys
 
 from .app import (
     __version__,
+    cmd_devices,
     cmd_login,
     cmd_login_qr,
     cmd_logout,
@@ -22,9 +23,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_serve = sub.add_parser("serve", help="run the local HTTP bridge")
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8787)
-    p_serve.add_argument("--match", default=None, help="device SN/model/name substring")
+    p_serve.add_argument(
+        "--host", default=None, help="bind address (default: C1PRO_HOST or 127.0.0.1)"
+    )
+    p_serve.add_argument(
+        "--port", type=int, default=None, help="port (default: C1PRO_PORT or 8787)"
+    )
+    p_serve.add_argument(
+        "--match", default=None, help="device SN/model/name substring"
+    )
     p_serve.add_argument("--sn", default=None, help="exact device serial number")
     p_serve.add_argument("--timeout", type=float, default=6.0)
     p_serve.add_argument("--qr-port", type=int, default=8789)
@@ -60,6 +67,13 @@ def build_parser() -> argparse.ArgumentParser:
         p_client.add_argument("--token", default=None)
         p_client.add_argument("--timeout", type=float, default=12.0)
         p_client.set_defaults(func=_http_client, method=method, route=f"/{name}")
+
+    p_devices = sub.add_parser(
+        "devices", help="list smart plugs in the Sunlogin account"
+    )
+    p_devices.add_argument("--timeout", type=float, default=6.0)
+    p_devices.add_argument("--config-dir", default=None)
+    p_devices.set_defaults(func=cmd_devices)
 
     return parser
 

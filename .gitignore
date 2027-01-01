@@ -12,3 +12,4 @@ credentials.json
 *.svg
 .DS_Store
 
+.env

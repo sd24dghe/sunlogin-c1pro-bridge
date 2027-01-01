@@ -1,0 +1,13 @@
+services:
+  c1pro-bridge:
+    build: .
+    image: sunlogin-c1pro-bridge:local
+    restart: unless-stopped
+    # Host networking keeps the QR login page and the LAN API reachable.
+    network_mode: host
+    env_file: .env
+    volumes:
+      - c1pro-data:/var/lib/c1pro-bridge
+
+volumes:
+  c1pro-data:

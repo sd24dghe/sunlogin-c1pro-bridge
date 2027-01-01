@@ -1,0 +1,14 @@
+# Home Assistant core RESTful Switch: no HACS, no custom component.
+# Put the token in secrets.yaml as c1pro_bridge_token.
+switch:
+  - platform: rest
+    name: "C1Pro NAS 硬盘"
+    resource: "http://192.168.1.50:8787/switch"
+    state_resource: "http://192.168.1.50:8787/status"
+    method: post
+    body_on: "on"
+    body_off: "off"
+    is_on_template: "{{ value_json.state == 'on' }}"
+    headers:
+      X-Bridge-Token: !secret c1pro_bridge_token
+    timeout: 15

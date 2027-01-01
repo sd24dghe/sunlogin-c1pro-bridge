@@ -8,7 +8,6 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
@@ -19,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 PLUGIN_SCHEMA = "==smart-plug=="
 APP_ID = "kNUC97u86Zr7mt9xeZVl"
@@ -77,25 +76,11 @@ def error_from(parsed: dict[str, Any] | None, fallback: str) -> str:
 
 
 def _read_response(body: bytes) -> dict[str, Any] | None:
-    path: Path | None = None
     try:
-        fd, name = tempfile.mkstemp(prefix="c1pro_", suffix=".json")
-        path = Path(name)
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(body)
-        cached = path.read_bytes()
-        try:
-            parsed = json.loads(cached.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            return None
-        return parsed if isinstance(parsed, dict) else None
-    finally:
-        if path is not None:
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        parsed = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def request_json(
@@ -363,6 +348,7 @@ class CredentialStore:
                 and os.environ.get("C1PRO_DISABLE_KEYCHAIN") != "1"
             )
         self.use_keychain = use_keychain
+        self._lock = threading.RLock()
 
     def _read_file(self) -> dict[str, str]:
         if not self.file_path.exists():
@@ -375,7 +361,9 @@ class CredentialStore:
 
     def _write_file(self, data: dict[str, str]) -> None:
         self.config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        tmp = self.config_dir / f".credentials.{os.getpid()}.tmp"
+        tmp = self.config_dir / (
+            f".credentials.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=2, sort_keys=True)
@@ -420,46 +408,69 @@ class CredentialStore:
             check=False,
         )
 
+    def _keychain_delete(self, service: str) -> None:
+        subprocess.run(
+            [
+                "security",
+                "delete-generic-password",
+                "-a",
+                os.environ.get("USER", "c1pro"),
+                "-s",
+                service,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=6,
+            check=False,
+        )
+
     def get(self, key: str) -> str:
-        if self.use_keychain:
-            return self._keychain_get(self.KEYCHAIN_NAMES[key])
-        return str(self._read_file().get(key, ""))
+        with self._lock:
+            if self.use_keychain:
+                return self._keychain_get(self.KEYCHAIN_NAMES[key])
+            return str(self._read_file().get(key, ""))
 
     def set(self, key: str, value: str) -> None:
         if not value:
+            self.delete(key)
             return
-        if self.use_keychain:
-            self._keychain_set(self.KEYCHAIN_NAMES[key], value)
-            return
-        data = self._read_file()
-        data[key] = value
-        self._write_file(data)
+        self.update({key: value})
 
-    def delete(self, key: str) -> None:
-        if self.use_keychain:
-            subprocess.run(
-                [
-                    "security",
-                    "delete-generic-password",
-                    "-a",
-                    os.environ.get("USER", "c1pro"),
-                    "-s",
-                    self.KEYCHAIN_NAMES[key],
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=6,
-                check=False,
-            )
+    def update(self, values: dict[str, str]) -> None:
+        """Atomically apply several credential changes to the file backend."""
+        if not values:
             return
-        data = self._read_file()
-        if key in data:
-            del data[key]
+        with self._lock:
+            if self.use_keychain:
+                for key, value in values.items():
+                    service = self.KEYCHAIN_NAMES[key]
+                    if value:
+                        self._keychain_set(service, value)
+                    else:
+                        self._keychain_delete(service)
+                return
+            data = self._read_file()
+            for key, value in values.items():
+                if value:
+                    data[key] = value
+                else:
+                    data.pop(key, None)
             self._write_file(data)
 
+    def delete(self, key: str) -> None:
+        with self._lock:
+            if self.use_keychain:
+                self._keychain_delete(self.KEYCHAIN_NAMES[key])
+                return
+            data = self._read_file()
+            if key in data:
+                del data[key]
+                self._write_file(data)
+
     def clear(self) -> None:
-        for key in self.KEYS:
-            self.delete(key)
+        with self._lock:
+            for key in self.KEYS:
+                self.delete(key)
 
 
 def _local_ipv4() -> str:
@@ -471,6 +482,19 @@ def _local_ipv4() -> str:
         return "127.0.0.1"
     finally:
         sock.close()
+
+
+def _bridge_token() -> str:
+    token = os.environ.get("C1PRO_BRIDGE_TOKEN", "")
+    if token:
+        return token
+    path = os.environ.get("C1PRO_BRIDGE_TOKEN_FILE", "")
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 class _QRHandler(BaseHTTPRequestHandler):
@@ -579,8 +603,12 @@ def run_qr_login(
             "access_token": access,
             "refresh_token": refresh if isinstance(refresh, str) else "",
         }
-        store.set("access_token", tokens["access_token"])
-        store.set("refresh_token", tokens["refresh_token"])
+        store.update(
+            {
+                "access_token": tokens["access_token"],
+                "refresh_token": tokens["refresh_token"],
+            }
+        )
         return tokens
     finally:
         server.shutdown()
@@ -596,6 +624,7 @@ class BridgeState:
         timeout: float,
         qr_port: int,
         allow_qr: bool = False,
+        require_device: bool = True,
     ) -> None:
         self.store = store
         self.match = match
@@ -603,9 +632,11 @@ class BridgeState:
         self.timeout = timeout
         self.qr_port = qr_port
         self.allow_qr = allow_qr
+        self.require_device = require_device
         self.token = ""
         self.sn = ""
         self.model = ""
+        self._lock = threading.RLock()
 
     def _get_credential(self, key: str, env_name: str = "") -> str:
         if env_name and os.environ.get(env_name):
@@ -621,8 +652,7 @@ class BridgeState:
             username = username or input("Sunlogin account: ").strip()
             password = password or getpass.getpass("Sunlogin password: ")
             if username and password:
-                self.store.set("username", username)
-                self.store.set("password", password)
+                self.store.update({"username": username, "password": password})
                 return username, password
         raise ControlError("missing_sunlogin_credentials")
 
@@ -640,8 +670,12 @@ class BridgeState:
         )[:64]
 
     def _save_tokens(self, tokens: dict[str, str]) -> None:
-        self.store.set("access_token", tokens.get("access_token", ""))
-        self.store.set("refresh_token", tokens.get("refresh_token", ""))
+        self.store.update(
+            {
+                "access_token": tokens.get("access_token", ""),
+                "refresh_token": tokens.get("refresh_token", ""),
+            }
+        )
 
     def _qr_or_raise(self, exc: ControlError) -> dict[str, str]:
         code = str(exc).casefold()
@@ -656,6 +690,10 @@ class BridgeState:
         raise exc
 
     def authenticate(self, force_refresh: bool = False) -> None:
+        with self._lock:
+            self._authenticate(force_refresh)
+
+    def _authenticate(self, force_refresh: bool = False) -> None:
         access = self._get_credential("access_token", "SUNLOGIN_TOKEN")
         refresh = self._get_credential("refresh_token", "SUNLOGIN_REFRESH_TOKEN")
 
@@ -666,7 +704,8 @@ class BridgeState:
                 devices = None
             if devices is not None:
                 self.token = access
-                self._apply_device(devices)
+                if self.require_device:
+                    self._apply_device(devices)
                 return
 
         if access and refresh:
@@ -675,7 +714,8 @@ class BridgeState:
                 access = tokens["access_token"]
                 self.token = access
                 devices = smartplugs(access, self.timeout)
-                self._apply_device(devices)
+                if self.require_device:
+                    self._apply_device(devices)
                 self._save_tokens(tokens)
                 return
             except ControlError:
@@ -689,10 +729,17 @@ class BridgeState:
         access = tokens["access_token"]
         self.token = access
         devices = smartplugs(access, self.timeout)
-        self._apply_device(devices)
+        if self.require_device:
+            self._apply_device(devices)
         self._save_tokens(tokens)
 
     def _request(
+        self, api_name: str, extra: dict[str, Any] | None = None
+    ) -> tuple[bool, dict[str, Any] | None, str]:
+        with self._lock:
+            return self._request_locked(api_name, extra)
+
+    def _request_locked(
         self, api_name: str, extra: dict[str, Any] | None = None
     ) -> tuple[bool, dict[str, Any] | None, str]:
         if not self.token:
@@ -725,9 +772,42 @@ class BridgeState:
         if "result" in data and bool(data["result"]):
             raise ControlError(error_from(data, "set_failed"))
 
+    def devices(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self.token:
+                self.authenticate()
+            try:
+                raw_devices = smartplugs(self.token, self.timeout)
+            except ControlError:
+                self.authenticate(force_refresh=True)
+                raw_devices = smartplugs(self.token, self.timeout)
+            summaries: list[dict[str, Any]] = []
+            for device in raw_devices:
+                sn = str(device.get("sn", ""))
+                outletcount = device.get("outletcount")
+                if not isinstance(outletcount, int):
+                    outletcount = None
+                summaries.append(
+                    {
+                        "sn": sn,
+                        "model": str(
+                            device.get("model")
+                            or device.get("product_name")
+                            or "C1Pro"
+                        )[:64],
+                        "name": str(
+                            device.get("name") or device.get("device_name") or ""
+                        )[:128],
+                        "outletcount": outletcount,
+                        "selected": bool(self.sn and sn == self.sn),
+                    }
+                )
+            return summaries
+
     @property
     def identity(self) -> dict[str, str]:
-        return {"device": self.model, "sn_last4": self.sn[-4:]}
+        with self._lock:
+            return {"device": self.model, "sn_last4": self.sn[-4:]}
 
 
 def _auth_error(data: dict[str, Any] | None, error: str) -> bool:
@@ -740,7 +820,7 @@ def _auth_error(data: dict[str, Any] | None, error: str) -> bool:
 
 def _bridge_handler(state: BridgeState, auth_token: str):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "C1ProBridge/0.1"
+        server_version = f"C1ProBridge/{__version__}"
 
         def log_message(self, _format: str, *_args: Any) -> None:
             return
@@ -786,7 +866,7 @@ def _bridge_handler(state: BridgeState, auth_token: str):
                         },
                     )
                     return
-                if route == "/status":
+                if route in ("/status", "/switch"):
                     current = state.status()
                     self.send_json(
                         200,
@@ -797,19 +877,63 @@ def _bridge_handler(state: BridgeState, auth_token: str):
                         },
                     )
                     return
+                if route == "/devices":
+                    self.send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "selected": state.identity,
+                            "devices": state.devices(),
+                        },
+                    )
+                    return
                 self.send_json(404, {"ok": False, "error": "not_found"})
             except ControlError as exc:
                 self.send_json(502, {"ok": False, "error": str(exc)[:160]})
+
+        def switch_body(self) -> str | None:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return None
+            if length <= 0 or length > 1024:
+                return None
+            raw = self.rfile.read(length).decode("utf-8", "replace").strip()
+            if raw.startswith("{"):
+                try:
+                    payload = json.loads(raw)
+                except json.JSONDecodeError:
+                    return None
+                if not isinstance(payload, dict):
+                    return None
+                raw = str(payload.get("state", "")).strip()
+            return {
+                "on": "on",
+                "1": "on",
+                "true": "on",
+                "off": "off",
+                "0": "off",
+                "false": "off",
+            }.get(raw.lower())
 
         def do_POST(self) -> None:
             if not self.authorized():
                 self.send_json(401, {"ok": False, "error": "unauthorized"})
                 return
             route = self.route()
-            if route not in ("/on", "/off"):
-                self.send_json(404, {"ok": False, "error": "not_found"})
-                return
-            target = 1 if route == "/on" else 0
+            if route == "/switch":
+                wanted = self.switch_body()
+                if wanted is None:
+                    self.send_json(
+                        400, {"ok": False, "error": "expected_on_or_off"}
+                    )
+                    return
+                target = 1 if wanted == "on" else 0
+            else:
+                if route not in ("/on", "/off"):
+                    self.send_json(404, {"ok": False, "error": "not_found"})
+                    return
+                target = 1 if route == "/on" else 0
             try:
                 state.set_state(target)
                 self.send_json(
@@ -827,15 +951,23 @@ def _bridge_handler(state: BridgeState, auth_token: str):
 
 
 def serve(args: Any) -> int:
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
-        if not os.environ.get("C1PRO_BRIDGE_TOKEN"):
-            print("error=set_C1PRO_BRIDGE_TOKEN_before_LAN_bind")
-            return 2
+    host = args.host or os.environ.get("C1PRO_HOST") or "127.0.0.1"
+    port = (
+        args.port
+        if args.port is not None
+        else int(os.environ.get("C1PRO_PORT") or 8787)
+    )
+    match = args.match or os.environ.get("C1PRO_MATCH") or None
+    sn = args.sn or os.environ.get("C1PRO_SN") or None
+    token = _bridge_token()
+    if host not in ("127.0.0.1", "localhost", "::1") and not token:
+        print("error=set_C1PRO_BRIDGE_TOKEN_or_FILE_before_LAN_bind")
+        return 2
     store = CredentialStore(args.config_dir)
     state = BridgeState(
         store,
-        match=args.match,
-        sn=args.sn,
+        match=match,
+        sn=sn,
         timeout=args.timeout,
         qr_port=args.qr_port,
         allow_qr=args.qr_on_alert,
@@ -846,15 +978,19 @@ def serve(args: Any) -> int:
         print(f"error={exc}"[:MAX_OUTPUT])
         return 1
 
-    server = ThreadingHTTPServer(
-        (args.host, args.port),
-        _bridge_handler(state, os.environ.get("C1PRO_BRIDGE_TOKEN", "")),
-    )
+    try:
+        server = ThreadingHTTPServer((host, port), _bridge_handler(state, token))
+    except OSError as exc:
+        print(f"error=bind_failed:{exc}"[:MAX_OUTPUT])
+        return 2
     identity = state.identity
+    actual_port = server.server_address[1]
     message = (
-        f"listening=http://{args.host}:{args.port} "
+        f"listening=http://{host}:{actual_port} "
         f"device={identity['device']} sn=***{identity['sn_last4']}"
     )
+    if not token:
+        message += " auth=none"
     print(message[:MAX_OUTPUT], flush=True)
     try:
         server.serve_forever()
@@ -865,49 +1001,98 @@ def serve(args: Any) -> int:
     return 0
 
 
-def _http_client(args: Any, method: str, route: str) -> int:
+def _bridge_http(args: Any, method: str, route: str) -> tuple[int, dict[str, Any]]:
     url = args.url.rstrip("/") + route
     headers = {}
-    token = args.token or os.environ.get("C1PRO_BRIDGE_TOKEN", "")
+    token = getattr(args, "token", "") or _bridge_token()
     if token:
         headers["X-Bridge-Token"] = token
     request = urllib.request.Request(url, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=args.timeout) as response:
             parsed = _read_response(response.read(65536)) or {}
+            return response.status, parsed
     except urllib.error.HTTPError as exc:
         parsed = _read_response(exc.read(65536)) or {}
-        print(f"error={error_from(parsed, f'http={exc.code}')}")
-        return 1
+        return exc.code, parsed
     except Exception as exc:
-        print(f"error=network={type(exc).__name__}")
+        return 0, {"ok": False, "error": f"network={type(exc).__name__}"}
+
+
+def _print_request_error(parsed: dict[str, Any], fallback: str) -> int:
+    message = error_from(parsed, fallback)
+    print(message if message.startswith("error=") else f"error={message}")
+    return 1
+
+
+def _http_client(args: Any, method: str, route: str) -> int:
+    code, parsed = _bridge_http(args, method, route)
+    if code == 0:
+        print(f"error={parsed.get('error', 'request_failed')}")
         return 1
     if not parsed.get("ok"):
-        print(f"error={error_from(parsed, 'request_failed')}")
-        return 1
+        return _print_request_error(parsed, f"http={code}")
     print(f"c1pro={parsed.get('state', 'unknown')}")
+    return 0
+
+
+def cmd_devices(args: Any) -> int:
+    store = CredentialStore(args.config_dir)
+    state = BridgeState(
+        store,
+        match=None,
+        sn=None,
+        timeout=args.timeout,
+        qr_port=8789,
+        allow_qr=False,
+        require_device=False,
+    )
+    try:
+        devices = state.devices()
+    except ControlError as exc:
+        print(f"error={exc}"[:MAX_OUTPUT])
+        return 1
+    for device in devices:
+        name = str(device.get("name", "")).replace("\n", " ").replace("\r", " ")
+        print(
+            f"device={device.get('model', '')} "
+            f"sn={device.get('sn', '')} "
+            f"name={name} "
+            f"outlets={device.get('outletcount')}"
+        )
+    if not devices:
+        print("devices=0")
     return 0
 
 
 def cmd_login(args: Any) -> int:
     store = CredentialStore(args.config_dir)
-    account = args.account or input("Sunlogin account: ").strip()
-    password = getpass.getpass("Sunlogin password: ")
+    account = (
+        args.account
+        or os.environ.get("SUNLOGIN_USERNAME")
+        or input("Sunlogin account: ").strip()
+    )
+    password = os.environ.get("SUNLOGIN_PASSWORD") or getpass.getpass(
+        "Sunlogin password: "
+    )
     try:
         tokens = login_tokens(account, password, args.timeout)
     except ControlError as exc:
         code = str(exc).casefold()
         if "new_device_alert" in code or "token_verify_fail" in code:
-            store.set("username", account)
-            store.set("password", password)
+            store.update({"username": account, "password": password})
             print("verification=required")
             return cmd_login_qr(args)
         print(f"error={exc}"[:MAX_OUTPUT])
         return 1
-    store.set("username", account)
-    store.set("password", password)
-    store.set("access_token", tokens["access_token"])
-    store.set("refresh_token", tokens["refresh_token"])
+    store.update(
+        {
+            "username": account,
+            "password": password,
+            "access_token": tokens["access_token"],
+            "refresh_token": tokens["refresh_token"],
+        }
+    )
     print("login=ok tokens_saved=1")
     return 0
 
