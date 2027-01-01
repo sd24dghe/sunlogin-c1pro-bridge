@@ -129,24 +129,38 @@ curl -fsSL https://raw.githubusercontent.com/sd24dghe/sunlogin-c1pro-bridge/main
 sudo bash install.sh
 ```
 
-脚本会让你选择 **pip + systemd** 或 **Docker + Compose**，然后自动生成 token、安装开机自启，并尝试让你登录向日葵账号。
+脚本会让你选择 **pip + systemd** 或 **Docker + Compose**，然后自动生成 token、安装开机自启，并尝试让你登录向日葵账号。非交互运行时：有 systemd 默认 pip；没有 systemd 且 Docker 可用时默认 Docker。
+
+> **环境要求**：pip 模式需要 **systemd + bash + apt**（Debian / Ubuntu / Armbian / Raspberry Pi OS 等）。OpenWrt 等没有 systemd 的系统请用 `--docker`（需要 Docker + Compose；这些系统通常也没有 bash，可先安装 bash，或直接参考 [`compose.yaml`](compose.yaml) 手动启动）。Docker 模式不依赖 Python 或 apt。
 
 非交互方式：
 
 ```bash
 sudo bash install.sh --pip --match 1234
 sudo bash install.sh --docker --mqtt-host 192.168.1.10
+sudo bash install.sh --pip --profile home --account YOUR_ORAY_ACCOUNT
 sudo bash install.sh --pip --dry-run     # 只看计划，不执行
 ```
 
 脚本会：
 
-- 安装依赖（pip 模式会通过 apt 补充 `git` / `python3-venv` 等缺失包）；
+- 安装依赖（pip 模式只在缺少 `git` / `python3` / `python3-venv` 时调用 apt-get；apt-get update 每次运行最多执行一次）；
 - 写入 `/etc/c1pro-bridge/bridge.env`（pip）或 `compose.yaml` + `.env`（Docker）；
 - 生成并打印本地 API token；
-- 尝试用 `c1pro-bridge login` 登录（需要交互终端；可以加 `--no-login` 跳过）；
+- 尝试用 `c1pro-bridge login` 登录（需要交互终端；可以加 `--no-login` 跳过；多账号可用 `--profile NAME`）；
 - 配置 systemd 或 Docker Compose 的开机自启；
-- 保留已有的 `bridge.env` / `.env`，重复运行不会重置 token。
+- 保留已有 token/设备和 MQTT 配置；只有本次显式传入的 `--port`、`--token`、`--match`、`--sn`、`--mqtt-*` 才会更新对应键；`--image` 会写入 `.env` 的 `C1PRO_IMAGE`；
+- 如果旧安装目录不是 git 仓库（例如手工复制安装），自动备份为 `<dir>.backup-<时间>` 后重新克隆，避免直接覆盖；
+- Docker 模式生成只使用镜像的 compose 文件，`--image` 可通过 `.env` 覆盖。
+
+卸载使用 [`uninstall.sh`](uninstall.sh)：
+
+```bash
+sudo bash uninstall.sh --pip            # 删除服务/程序，保留凭据和配置
+sudo bash uninstall.sh --pip --purge    # 额外删除凭据、环境文件、c1pro 用户
+sudo bash uninstall.sh --docker         # 停止容器并删除 compose 目录，保留数据卷
+sudo bash uninstall.sh --docker --purge # 同时删除数据卷
+```
 
 > 一键脚本只安装桥接服务和 MQTT/systemd/Docker 配置；Home Assistant 自定义组件需要你已经在运行 HA，并按 [Home Assistant](#home-assistant) 一节通过 HACS 或手动复制安装。
 
@@ -168,7 +182,7 @@ c1pro-bridge serve --match 1234
 也可以直接一条命令安装（不需要先 clone）：
 
 ```bash
-python3 -m pip install "git+https://github.com/sd24dghe/sunlogin-c1pro-bridge.git@v1.0.1"
+python3 -m pip install "git+https://github.com/sd24dghe/sunlogin-c1pro-bridge.git@v1.0.2"
 ```
 
 `pip` 安装后，命令行的使用方式和 `install.sh --pip` 完全一样；区别只是 `install.sh` 会额外创建系统用户、systemd 服务和开机自启。
@@ -178,7 +192,7 @@ python3 -m pip install "git+https://github.com/sd24dghe/sunlogin-c1pro-bridge.gi
 镜像发布在 **GitHub Container Registry**：
 
 ```bash
-docker pull ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.1
+docker pull ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.2
 ```
 
 使用仓库里的 [`compose.yaml`](compose.yaml)：
@@ -195,11 +209,16 @@ docker compose logs -f c1pro-bridge
 
 `compose.yaml` 使用 `network_mode: host`，这样局域网 API 和二维码登录页面可以通过宿主机 IP 访问。镜像支持 `linux/amd64` 和 `linux/arm64`，内置 `/healthz` 健康检查。
 
-如果本机的 Docker Hub / GHCR 访问不畅，可以在构建时指定基础镜像源（`Dockerfile` 支持 `BASE_IMAGE` 参数）：
+`compose.yaml` 默认只使用 GHCR 镜像；需要从源码本地构建时，叠加 [`compose.build.yaml`](compose.build.yaml)：
 
 ```bash
-docker compose build --build-arg BASE_IMAGE=YOUR_MIRROR/library/python:3.12-slim
+docker compose -f compose.yaml -f compose.build.yaml build
+# 或指定基础镜像源：
+docker compose -f compose.yaml -f compose.build.yaml build \
+  --build-arg BASE_IMAGE=YOUR_MIRROR/library/python:3.12-slim
 ```
+
+`compose.yaml` 的镜像 tag 由 `C1PRO_IMAGE_TAG` 控制（默认 `1.0.2`）；`install.sh --docker --image ...` 会把完整镜像写入 `.env` 的 `C1PRO_IMAGE`。
 
 ## 登录与多账号
 
@@ -361,10 +380,10 @@ curl -H "X-Bridge-Token: $C1PRO_BRIDGE_TOKEN" http://127.0.0.1:8787/health
 
 ```json
 GET /healthz
-{"ok":true,"service":"c1pro-bridge","version":"1.0.1"}
+{"ok":true,"service":"c1pro-bridge","version":"1.0.2"}
 
 GET /health
-{"ok":true,"service":"c1pro-bridge","version":"1.0.1","profile":"default",
+{"ok":true,"service":"c1pro-bridge","version":"1.0.2","profile":"default",
  "device":"C1Pro-BLE-V3","sn_last4":"1234"}
 
 GET /status
@@ -372,7 +391,7 @@ GET /status
  "pending":false,"cached":true,"source":"cloud","age_ms":412}
 
 GET /profiles
-{"ok":true,"service":"c1pro-bridge","version":"1.0.1","default":"home","profiles":[
+{"ok":true,"service":"c1pro-bridge","version":"1.0.2","default":"home","profiles":[
   {"profile":"home","device":"C1Pro-BLE-V3","name":"NAS 硬盘供电","sn":"SN...",
    "sn_last4":"1234","available":true,"error":"","pending":false,
    "source":"cloud","state":"on","age_ms":412},
@@ -400,7 +419,7 @@ POST /on?profile=home
 
 ### 方式 1：原生 HA 集成（推荐，多账号支持）
 
-仓库自带一个轻量的 Home Assistant 自定义集成，位于 [`custom_components/c1pro_bridge`](custom_components/c1pro_bridge)。它只跟你的本地桥接通信，不保存 Oray 账号密码。
+仓库自带一个轻量的 Home Assistant 自定义集成，位于 [`custom_components/c1pro_bridge`](custom_components/c1pro_bridge)。它只跟你的本地桥接通信，不保存 Oray 账号密码。最低 Home Assistant 版本为 2024.11。
 
 **HACS 安装：**
 
@@ -413,15 +432,21 @@ POST /on?profile=home
 
 **手动安装：** 把 `custom_components/c1pro_bridge` 复制到 HA 配置目录的 `custom_components/` 下，重启 HA，再添加集成。
 
+> **HACS 结构**：本仓库是标准 HACS Integration 仓库布局（根目录 `hacs.json` + `custom_components/c1pro_bridge/`），不是把组件放在仓库根目录。仓库已增加 HACS validation workflow；HACS 添加自定义仓库时类型选择 Integration 即可。
+
 集成会：
 
 - 调用 `/profiles?refresh=1` 自动发现所有账号 profile；
-- 为每个 profile 创建一个开关实体；
+- 为每个 profile 创建一个开关实体；运行期间新增 profile 会自动添加实体，不需要重载集成；
 - 每 30 秒刷新一次状态；
 - 调用 `/on` / `/off?profile=...` 控制；
-- 兼容 0.2.x 的旧桥接（自动回退到 `/health` + `/status`）。
+- 兼容 0.2.x 的旧桥接（自动回退到 `/health` + `/status`）；
+- token 失效时通过 HA 的 reauth 流程提示重新输入；桥接地址或 token 变更可使用 Reconfigure；
+- 集成层有独立的单元测试（`tests/test_ha_component.py`），覆盖 API 客户端、coordinator、switch 动态发现、config flow、setup/unload；CI 同时运行 hassfest 与 HACS validation。
 
 HA 必须能访问桥接服务的端口；如果桥接启用了 `C1PRO_BRIDGE_TOKEN`，填写相同的 token。桥接 URL 不要填 `127.0.0.1`（除非 HA 和桥接在同一网络命名空间），一般填 NAS 的局域网 IP。
+
+> **关于 `iot_class: local_polling`**：HA 只轮询局域网里的 c1pro-bridge，因此集成被标为本地轮询；但桥接本身仍需要访问向日葵云端，**不是离线控制**。桥接或云端不可用时，实体可能变为 unavailable。
 
 ### 方式 2：RESTful Switch（零安装 YAML）
 
@@ -490,7 +515,22 @@ C1PRO_MQTT_PORT=1883
 C1PRO_MQTT_USERNAME=USER
 C1PRO_MQTT_PASSWORD=PASS
 C1PRO_MQTT_TOPIC_PREFIX=c1pro-bridge
+# 可选 TLS：
+# C1PRO_MQTT_TLS=1
+# C1PRO_MQTT_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+# C1PRO_MQTT_CERTFILE=/path/client.crt
+# C1PRO_MQTT_KEYFILE=/path/client.key
+# C1PRO_MQTT_TLS_INSECURE=0
 ```
+
+TLS 也可以直接用命令行：
+
+```bash
+c1pro-bridge serve --mqtt --mqtt-host 192.168.1.10 --mqtt-tls \
+  --mqtt-ca-certs /etc/ssl/certs/ca-certificates.crt
+```
+
+`--mqtt-certfile` / `--mqtt-keyfile` 用于 mTLS；`--mqtt-tls-insecure` 会关闭证书校验，只建议在受控测试环境使用。
 
 行为：
 
@@ -498,8 +538,9 @@ C1PRO_MQTT_TOPIC_PREFIX=c1pro-bridge
 - command topic：`<topic-prefix>/<profile>_<sn-hash>/set`，接收 `ON` / `OFF`；
 - discovery topic：`<discovery-prefix>/switch/c1pro_bridge_<profile>_<sn-hash>/config`；
 - bridge 级 availability：`<topic-prefix>/availability`，LWT 为 `offline`；
-- 每 `C1PRO_MQTT_POLL_INTERVAL`（默认 30 秒）轮询云端状态，并在值变化时发布；
-- 支持 `--mqtt-tls`、`--mqtt-client-id`、`--no-mqtt-discovery` 等参数。
+- 每 `C1PRO_MQTT_POLL_INTERVAL` 轮询云端状态（默认 30 秒，**最小 30 秒**），并在值变化时发布；最多 4 个 profile 并发轮询，单个 profile 失败后指数退避（上限 300 秒）；
+- **只在云端确认后发布 state**：命令执行期间保留上一个已确认值，不会先发乐观 ON/OFF；REST API 则仍通过 `pending: true` 暴露乐观状态；
+- 支持 `--mqtt-tls`、`--mqtt-ca-certs`、`--mqtt-certfile`、`--mqtt-keyfile`、`--mqtt-tls-insecure`、`--mqtt-client-id`、`--no-mqtt-discovery` 等参数。
 
 同一台机器运行多个桥接实例时，请给它们不同的 `C1PRO_MQTT_TOPIC_PREFIX` 或 `C1PRO_MQTT_CLIENT_ID`，避免 topic 冲突。MQTT 命令会真实改变插座状态；请给 broker 配置认证，不要把命令 topic 暴露给不可信设备。
 
@@ -530,7 +571,9 @@ C1PRO_MQTT_TOPIC_PREFIX=c1pro-bridge
 - `/healthz` 是公开的存活探针，不包含设备信息；其余接口都需要 token；
 - `C1PRO_BRIDGE_TOKEN` 是**本地 API token**，不是你的向日葵密码。请用 `openssl rand -hex 32` 生成；
 - token 通过 HTTP 明文传输；只应在可信局域网使用；需要跨网访问时请使用 TLS 反向代理和额外访问控制；
+- `C1PRO_BRIDGE_TOKEN_FILE` 建议 `chmod 600`；如果文件对 group/other 可读，桥接会输出 warning；
 - 向日葵账号密码会保存在本机（Linux 为 `0600` 文件，macOS 为 Keychain），用于令牌刷新和自动重新登录；多账号 profile 使用独立的凭据目录/Keychain 命名空间；
+- Linux 上暂未接入 `systemd-creds` / Secret Service，凭据文件权限为 `0600`，请保护运行用户和磁盘（全盘加密、系统权限）；macOS 使用 Keychain；
 - 建议使用专用系统用户（例如 `c1pro`）运行，并启用 systemd 的文件系统保护；
 - 如果只在本机使用，仍建议设置 `C1PRO_BRIDGE_TOKEN`；
 - HA 自定义集成只需要本地桥接 token；MQTT 只通过本地桥接发布状态/接收命令，都不需要向日葵账号密码；
@@ -558,10 +601,14 @@ C1PRO_MQTT_TOPIC_PREFIX=c1pro-bridge
 | `C1PRO_MQTT_DISCOVERY_PREFIX` | Home Assistant discovery 前缀；默认 `homeassistant` |
 | `C1PRO_MQTT_DISCOVERY` | 是否发布 discovery；默认开 |
 | `C1PRO_MQTT_TLS` | 是否使用 MQTT TLS |
-| `C1PRO_MQTT_POLL_INTERVAL` | MQTT 轮询云端状态的间隔；默认 30 秒 |
+| `C1PRO_MQTT_CA_CERTS` | MQTT TLS 的 CA 文件 |
+| `C1PRO_MQTT_CERTFILE` / `C1PRO_MQTT_KEYFILE` | MQTT mTLS 客户端证书/私钥 |
+| `C1PRO_MQTT_TLS_INSECURE` | 关闭 MQTT TLS 证书校验（不建议） |
+| `C1PRO_MQTT_POLL_INTERVAL` | MQTT 轮询云端状态的间隔；默认 30 秒，最小 30 秒 |
 | `C1PRO_MQTT_CLIENT_ID` | MQTT client id |
 | `C1PRO_REFRESH_MARGIN` | 提前刷新 token 的秒数；默认 600 |
 | `C1PRO_REFRESH_RETRY_INTERVAL` | token 刷新失败后的重试间隔；默认 30 秒 |
+| `C1PRO_FALLBACK_REFRESH_INTERVAL` | 无 JWT `exp` 的 opaque token 的兜底刷新间隔；默认 1800 秒 |
 | `C1PRO_STATE_CACHE_TTL` | `/status` 缓存秒数；默认 5 |
 | `C1PRO_CONFIRM_TIMEOUT` | 乐观命令的云端确认超时；默认 15 秒 |
 | `C1PRO_CONFIRM_INTERVAL` | 确认轮询间隔；默认 1 秒 |
@@ -607,6 +654,8 @@ sudo journalctl -u c1pro-bridge -f
 
 unit 从 `bridge.env` 读取 `C1PRO_BRIDGE_TOKEN`、`C1PRO_HOST`、`C1PRO_PORT`、`C1PRO_MATCH`、`C1PRO_PROFILES_FILE`、MQTT 开关等变量；`ExecStart` 不再写死地址和端口。示例 `bridge.env` 已经包含 `C1PRO_HOST=0.0.0.0` 和 `C1PRO_PORT=8787`。
 
+> 仓库里的 unit 文件假定安装目录是 `/opt/c1pro-bridge`；用 `install.sh --pip --dir /somewhere` 会自动生成对应路径的 unit。`install.sh` 生成 unit 时会针对 `/home/*`、`/root/*` 把 `ProtectHome` 调整为 `read-only`，避免服务无法读取程序目录。手工使用仓库 unit 安装到其他目录时，请同步修改 `WorkingDirectory` 和 `ExecStart`。`StateDirectory` 与手工 `install -d` 有重复，但不会造成问题。
+
 ## Docker 部署
 
 仓库里的 [`compose.yaml`](compose.yaml) 使用 GHCR 镜像。也支持本地从源码构建：
@@ -632,13 +681,13 @@ docker compose up -d
 ## 开发与测试
 
 ```bash
-python -m pip install .
+python -m pip install ".[test]"
 python -m unittest discover -s tests -v
 ```
 
-测试使用模拟状态和本地 HTTP 服务，不会访问向日葵账号，也不会打开或关闭真实插座。当前测试覆盖 token 主动刷新、状态缓存、乐观更新确认、profiles、HTTP 端点、MQTT payload 等。
+当前共 **56 个测试**。测试使用模拟状态、本地 HTTP 服务和 Home Assistant stub，不会访问向日葵账号，也不会打开或关闭真实插座。覆盖范围包括 token 主动刷新/兜底刷新、成功响应的 result/code 解析、结构化 auth 错误、状态缓存、乐观更新确认、profiles、HTTP 端点、MQTT payload/退避、Home Assistant API/coordinator/switch/config flow/reauth/reconfigure，以及 install.sh 的环境文件同步和凭据检测。
 
-CI 在 Ubuntu（Python 3.10–3.13）和 macOS（Python 3.12）上运行；另有 hassfest 检查 Home Assistant 集成，以及在 v* tag 上构建多架构 Docker 镜像。
+CI 在 Ubuntu（Python 3.10–3.13）和 macOS（Python 3.12）上运行，安装 `.[test]`；另有 hassfest 与 HACS validation 检查 Home Assistant 集成，以及在 v* tag 上构建多架构 Docker 镜像。
 
 ## 常见问题
 
@@ -666,6 +715,22 @@ CI 在 Ubuntu（Python 3.10–3.13）和 macOS（Python 3.12）上运行；另�
 
 代码会列出所有 `device_type == "sl_smartplug"` 的设备，但当前只在 C1Pro-BLE-V3 上完整验证；其他型号取决于云端是否支持相同的 `get_plug_status` / `set_plug_status` 接口。
 
+**为什么用 MQTT 发送命令后，状态 topic 没有立刻变成 ON/OFF？**
+
+MQTT 只发布云端确认后的状态，避免订阅方看到尚未确认的乐观值；命令执行期间保留上一个已确认值。REST API 仍会立即返回 `pending: true` 和乐观状态，轮询 `/status` 或 `/profiles` 可观察确认结果。
+
+**HA 里换了桥接地址或 token 怎么办？**
+
+在设备与服务里打开本集成，使用 Reconfigure 修改桥接地址/token；token 失效时 HA 会自动发起 reauth，只需重新输入本地 API token，不需要删除重建 entry。
+
+**安装或升级时旧目录不是 git 仓库怎么办？**
+
+`install.sh --pip` 会把旧目录改名为 `<dir>.backup-<时间>` 后重新克隆，原目录作为备份保留；不会直接覆盖。N1 的旧手工安装也适用。
+
+**怎么卸载？**
+
+使用 `uninstall.sh`：默认会删除服务/程序和 compose 目录但保留凭据与数据；加 `--purge` 才会删除凭据、数据卷、环境文件和 `c1pro` 系统用户。详见 [一键安装](#一键安装)。
+
 **会自己乱开关吗？**
 
 桥接服务本身没有定时任务，也不会主动改变状态；只有你（或你的自动化系统）调用 `/on`、`/off`、`/switch`，或者通过 MQTT 命令 topic 发送命令时才会发出控制请求。`/status`、`/profiles`、`/devices` 是只读请求。
@@ -682,7 +747,7 @@ sudo systemctl restart c1pro-bridge
 
 **Docker 镜像在哪里？**
 
-`ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.1`（多架构）。如果 GHCR 访问受限，可以在仓库里用 `compose.yaml` + `build: .` 本地构建。
+`ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.2`（多架构）。如果 GHCR 访问受限，可以在仓库里用 `compose.yaml` + `compose.build.yaml` 本地构建。
 
 **向日葵修改了接口导致失败怎么办？**
 

@@ -23,12 +23,24 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: C1ProCoordinator = hass.data[DOMAIN][entry.entry_id]
-    profiles = (coordinator.data or {}).get("profiles", [])
-    async_add_entities(
-        C1ProSwitch(coordinator, entry, profile)
-        for profile in profiles
-        if isinstance(profile, dict) and profile.get("profile")
-    )
+    known: set[str] = set()
+
+    def add_new_profiles() -> None:
+        profiles = (coordinator.data or {}).get("profiles", [])
+        new_entities: list[C1ProSwitch] = []
+        for profile in profiles:
+            if not isinstance(profile, dict):
+                continue
+            name = profile.get("profile")
+            if not name or name in known:
+                continue
+            known.add(str(name))
+            new_entities.append(C1ProSwitch(coordinator, entry, profile))
+        if new_entities:
+            async_add_entities(new_entities)
+
+    add_new_profiles()
+    entry.async_on_unload(coordinator.async_add_listener(add_new_profiles))
 
 
 class C1ProSwitch(CoordinatorEntity, SwitchEntity):

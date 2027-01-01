@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -45,7 +46,7 @@ class C1ProCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.session, self.url, self.token, refresh=True
             )
         except C1ProAuthError as exc:
-            raise UpdateFailed(f"Authentication failed: {exc}") from exc
+            raise ConfigEntryAuthFailed(f"Authentication failed: {exc}") from exc
         except C1ProConnectionError as exc:
             raise UpdateFailed(f"Cannot connect to bridge: {exc}") from exc
         except C1ProError as exc:
@@ -53,9 +54,13 @@ class C1ProCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def async_set_state(self, profile: str, turn_on: bool) -> None:
         path = ("/on" if turn_on else "/off") + f"?profile={quote(profile, safe='')}"
-        result = await request_json(
-            self.session, self.url, self.token, "POST", path
-        )
+        try:
+            result = await request_json(
+                self.session, self.url, self.token, "POST", path
+            )
+        except C1ProAuthError:
+            self.entry.async_start_reauth(self.hass)
+            raise
         data = dict(self.data or {})
         profiles = [dict(item) for item in data.get("profiles", [])]
         for item in profiles:

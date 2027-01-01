@@ -127,24 +127,38 @@ curl -fsSL https://raw.githubusercontent.com/sd24dghe/sunlogin-c1pro-bridge/main
 sudo bash install.sh
 ```
 
-The script offers **pip + systemd** or **Docker + Compose**, generates the local token, installs autostart, and attempts the Sunlogin login.
+The script offers **pip + systemd** or **Docker + Compose**, generates the local token, installs autostart, and attempts the Sunlogin login. Non-interactively it picks pip when systemd is present, otherwise Docker when available.
+
+> **Requirements**: pip mode needs **systemd + bash + apt** (Debian/Ubuntu/Armbian/Raspberry Pi OS). OpenWrt and other non-systemd systems should use `--docker` (Docker + Compose; if bash is missing, install it or use [`compose.yaml`](compose.yaml) directly). Docker mode does not need Python or apt.
 
 Non-interactive examples:
 
 ```bash
 sudo bash install.sh --pip --match 1234
 sudo bash install.sh --docker --mqtt-host 192.168.1.10
+sudo bash install.sh --pip --profile home --account YOUR_ORAY_ACCOUNT
 sudo bash install.sh --pip --dry-run
 ```
 
 The installer:
 
-- Installs missing pip dependencies (on apt-based systems);
+- Installs missing apt packages only when needed (`apt-get update` at most once per run);
 - Writes `/etc/c1pro-bridge/bridge.env` (pip) or `compose.yaml` + `.env` (Docker);
 - Generates and prints the local API token;
-- Attempts `c1pro-bridge login` when an interactive terminal is available (`--no-login` skips it);
+- Attempts `c1pro-bridge login` when an interactive terminal is available (`--no-login` skips it; `--profile NAME` logs in a profile);
 - Configures systemd or Docker Compose autostart;
-- Preserves an existing `bridge.env` / `.env` and token on reruns.
+- Preserves the token/device/MQTT settings; only explicitly passed `--port`, `--token`, `--match`, `--sn`, or `--mqtt-*` values are updated; `--image` is written to `.env` as `C1PRO_IMAGE`;
+- Backs up an existing non-git install directory to `<dir>.backup-<time>` before re-cloning;
+- Docker mode generates an image-only compose file that honors `C1PRO_IMAGE` from `.env`.
+
+Uninstall with [`uninstall.sh`](uninstall.sh):
+
+```bash
+sudo bash uninstall.sh --pip            # remove service/program, keep credentials/config
+sudo bash uninstall.sh --pip --purge    # also remove credentials, env, c1pro user
+sudo bash uninstall.sh --docker         # stop container, remove compose dir, keep volume
+sudo bash uninstall.sh --docker --purge # also remove the volume
+```
 
 > The script installs the bridge service only. The Home Assistant custom component requires an existing HA installation; install it via HACS or manual copy as described below.
 
@@ -166,7 +180,7 @@ c1pro-bridge serve --match 1234
 Or install directly without cloning:
 
 ```bash
-python3 -m pip install "git+https://github.com/sd24dghe/sunlogin-c1pro-bridge.git@v1.0.1"
+python3 -m pip install "git+https://github.com/sd24dghe/sunlogin-c1pro-bridge.git@v1.0.2"
 ```
 
 The pip path remains the primary mode. `install.sh --pip` adds a system user, systemd unit, and autostart around the same CLI.
@@ -176,7 +190,7 @@ The pip path remains the primary mode. `install.sh --pip` adds a system user, sy
 The image is published on the **GitHub Container Registry**:
 
 ```bash
-docker pull ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.1
+docker pull ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.2
 ```
 
 Using the repository [`compose.yaml`](compose.yaml):
@@ -193,11 +207,16 @@ docker compose logs -f c1pro-bridge
 
 `compose.yaml` uses `network_mode: host` so the LAN API and QR login page are reachable through the host IP. The image supports `linux/amd64` and `linux/arm64` and includes a `/healthz` healthcheck.
 
-For restricted networks, pass a base image mirror to the build:
+`compose.yaml` uses the GHCR image only. For a local build, use the [`compose.build.yaml`](compose.build.yaml) overlay:
 
 ```bash
-docker compose build --build-arg BASE_IMAGE=YOUR_MIRROR/library/python:3.12-slim
+docker compose -f compose.yaml -f compose.build.yaml build
+# or with a base-image mirror:
+docker compose -f compose.yaml -f compose.build.yaml build \
+  --build-arg BASE_IMAGE=YOUR_MIRROR/library/python:3.12-slim
 ```
+
+`compose.yaml` selects the tag with `C1PRO_IMAGE_TAG` (default `1.0.2`); `install.sh --docker --image ...` writes the full image to `.env` as `C1PRO_IMAGE`.
 
 ## Login and multi-account
 
@@ -341,14 +360,14 @@ Except for `/healthz`, every request requires the token when `C1PRO_BRIDGE_TOKEN
 
 ```json
 GET /healthz
-{"ok":true,"service":"c1pro-bridge","version":"1.0.1"}
+{"ok":true,"service":"c1pro-bridge","version":"1.0.2"}
 
 GET /status
 {"ok":true,"profile":"home","state":"on","device":"C1Pro-BLE-V3","sn_last4":"1234",
  "pending":false,"cached":true,"source":"cloud","age_ms":412}
 
 GET /profiles
-{"ok":true,"service":"c1pro-bridge","version":"1.0.1","default":"home","profiles":[
+{"ok":true,"service":"c1pro-bridge","version":"1.0.2","default":"home","profiles":[
   {"profile":"home","device":"C1Pro-BLE-V3","name":"NAS disk power","sn":"SN...",
    "sn_last4":"1234","available":true,"error":"","pending":false,
    "source":"cloud","state":"on","age_ms":412}
@@ -372,7 +391,7 @@ Errors use `{"ok":false,"error":"..."}`:
 
 ### Option 1: Native integration (recommended, multi-account)
 
-The repository includes a thin HA custom integration in [`custom_components/c1pro_bridge`](custom_components/c1pro_bridge). It talks only to the local bridge and never stores Oray credentials.
+The repository includes a thin HA custom integration in [`custom_components/c1pro_bridge`](custom_components/c1pro_bridge). It talks only to the local bridge and never stores Oray credentials. Minimum Home Assistant version: 2024.11.
 
 **HACS:**
 
@@ -385,15 +404,21 @@ The repository includes a thin HA custom integration in [`custom_components/c1pr
 
 **Manual:** copy `custom_components/c1pro_bridge` into your HA config directory, restart HA, then add the integration.
 
+> **HACS layout**: this is a standard HACS integration repository (`hacs.json` at the root plus `custom_components/c1pro_bridge/`), not a repository whose root is the integration directory. CI runs HACS validation as well as hassfest.
+
 The integration:
 
 - Calls `/profiles?refresh=1` and discovers every account profile;
-- Creates one switch per profile;
+- Creates one switch per profile; new profiles appearing later are added without reloading the integration;
 - Refreshes every 30 seconds;
 - Controls devices through `/on` / `/off?profile=...`;
-- Falls back to `/health` + `/status` for older 0.2.x bridges.
+- Falls back to `/health` + `/status` for older 0.2.x bridges;
+- Triggers HA reauth when the bridge token becomes invalid, and supports Reconfigure for a new bridge URL/token;
+- Has its own unit tests in `tests/test_ha_component.py` (API client, coordinator, dynamic switches, config flow, setup/unload); CI runs hassfest and HACS validation.
 
 HA must be able to reach the bridge port. Use the bridge's LAN IP, not `127.0.0.1` (unless HA and the bridge share a network namespace). If `C1PRO_BRIDGE_TOKEN` is set, use the same token.
+
+> **`iot_class: local_polling`**: HA polls the local c1pro-bridge, so the integration is marked local_polling. The bridge itself still needs the Sunlogin cloud; this is **not offline control**.
 
 ### Option 2: RESTful Switch (YAML only, no custom component)
 
@@ -446,7 +471,22 @@ C1PRO_MQTT_PORT=1883
 C1PRO_MQTT_USERNAME=USER
 C1PRO_MQTT_PASSWORD=PASS
 C1PRO_MQTT_TOPIC_PREFIX=c1pro-bridge
+# Optional TLS:
+# C1PRO_MQTT_TLS=1
+# C1PRO_MQTT_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+# C1PRO_MQTT_CERTFILE=/path/client.crt
+# C1PRO_MQTT_KEYFILE=/path/client.key
+# C1PRO_MQTT_TLS_INSECURE=0
 ```
+
+TLS can also be passed on the command line:
+
+```bash
+c1pro-bridge serve --mqtt --mqtt-host 192.168.1.10 --mqtt-tls \
+  --mqtt-ca-certs /etc/ssl/certs/ca-certificates.crt
+```
+
+`--mqtt-certfile` / `--mqtt-keyfile` enable mTLS; `--mqtt-tls-insecure` disables certificate verification and should only be used in controlled testing.
 
 Behavior:
 
@@ -454,8 +494,9 @@ Behavior:
 - Command topic: `<topic-prefix>/<profile>_<sn-hash>/set`;
 - Discovery topic: `<discovery-prefix>/switch/c1pro_bridge_<profile>_<sn-hash>/config`;
 - Shared availability topic: `<topic-prefix>/availability`, LWT `offline`;
-- Cloud state is polled every `C1PRO_MQTT_POLL_INTERVAL` (default 30s) and published on change;
-- Supports `--mqtt-tls`, `--mqtt-client-id`, and `--no-mqtt-discovery`.
+- Cloud state is polled every `C1PRO_MQTT_POLL_INTERVAL` (default 30s, **minimum 30s**); at most 4 profiles are polled concurrently, with per-profile exponential backoff after failures (capped at 300s);
+- **State is published only after cloud confirmation**: the previous confirmed value remains retained while a command is pending. REST still exposes optimistic `pending: true`;
+- Supports `--mqtt-tls`, `--mqtt-ca-certs`, `--mqtt-certfile`, `--mqtt-keyfile`, `--mqtt-tls-insecure`, `--mqtt-client-id`, and `--no-mqtt-discovery`.
 
 When running multiple bridge instances, use distinct `C1PRO_MQTT_TOPIC_PREFIX` or `C1PRO_MQTT_CLIENT_ID` values. MQTT commands change real plug state; configure broker authentication and never expose command topics to untrusted devices.
 
@@ -483,8 +524,9 @@ Do not substitute this project for the NAS's safe unmount, sleep, or UPS shutdow
 - **Loopback by default**; binding to a LAN address requires `C1PRO_BRIDGE_TOKEN`;
 - `/healthz` is public and contains no device data; all other endpoints require the token;
 - `C1PRO_BRIDGE_TOKEN` is a **local API token**, not your Sunlogin password;
+- `C1PRO_BRIDGE_TOKEN_FILE` is recommended to be `0600`; the bridge logs a warning if it is group/world readable;
 - Token and API traffic are plain HTTP; use only on a trusted LAN, or a TLS reverse proxy with access control;
-- The Sunlogin password is stored locally (Linux `0600` file, macOS Keychain) for token refresh and re-login; profiles have separate credential directories/Keychain namespaces;
+- The Sunlogin password is stored locally (Linux `0600` file, macOS Keychain) for token refresh and re-login; profiles have separate credential directories/Keychain namespaces. Linux currently uses a protected file rather than systemd-creds/Secret Service; protect the host and disk;
 - Run as a dedicated user (`c1pro`) and use the systemd hardening options;
 - The HA adapter needs only the local bridge token; MQTT only talks to the local bridge; neither needs Oray credentials;
 - Secure the MQTT broker: command topics can control the plug.
@@ -503,8 +545,11 @@ Do not substitute this project for the NAS's safe unmount, sleep, or UPS shutdow
 | `C1PRO_MQTT_USERNAME` / `C1PRO_MQTT_PASSWORD` | MQTT authentication |
 | `C1PRO_MQTT_TOPIC_PREFIX` / `C1PRO_MQTT_DISCOVERY_PREFIX` | MQTT topic/discovery prefixes |
 | `C1PRO_MQTT_DISCOVERY` / `C1PRO_MQTT_TLS` | Discovery toggle / TLS |
-| `C1PRO_MQTT_POLL_INTERVAL` / `C1PRO_MQTT_CLIENT_ID` | Polling interval / client id |
+| `C1PRO_MQTT_CA_CERTS` / `C1PRO_MQTT_CERTFILE` / `C1PRO_MQTT_KEYFILE` | MQTT TLS CA / client certificate / key |
+| `C1PRO_MQTT_TLS_INSECURE` | Disable MQTT certificate verification (not recommended) |
+| `C1PRO_MQTT_POLL_INTERVAL` / `C1PRO_MQTT_CLIENT_ID` | Polling interval (minimum 30s) / client id |
 | `C1PRO_REFRESH_MARGIN` / `C1PRO_REFRESH_RETRY_INTERVAL` | Proactive refresh margin/retry |
+| `C1PRO_FALLBACK_REFRESH_INTERVAL` | Fallback refresh for opaque tokens without JWT `exp` (default 1800s) |
 | `C1PRO_STATE_CACHE_TTL` | `/status` cache TTL (default 5s) |
 | `C1PRO_CONFIRM_TIMEOUT` / `C1PRO_CONFIRM_INTERVAL` | Optimistic confirmation timeout/interval |
 | `C1PRO_AUTH_RETRY_INTERVAL` | Login retry interval |
@@ -523,13 +568,13 @@ For complete step-by-step commands, see the [Chinese README](README.md) or use `
 ## Development and tests
 
 ```bash
-python -m pip install .
+python -m pip install ".[test]"
 python -m unittest discover -s tests -v
 ```
 
-Tests use simulated state and local HTTP servers; they never contact a Sunlogin account or toggle a real plug. They cover proactive token refresh, caching, optimistic confirmation, profiles, HTTP endpoints, and MQTT payloads.
+There are **56 tests**. Tests use simulated state, local HTTP servers, and Home Assistant stubs; they never contact a Sunlogin account or toggle a real plug. Coverage includes proactive/fallback token refresh, success `result`/`code` parsing, structured auth errors, caching, optimistic confirmation, profiles, HTTP endpoints, MQTT payloads/backoff, the HA API/coordinator/switch/config flow/reauth/reconfigure, and install.sh env/credential handling.
 
-CI runs on Ubuntu (Python 3.10–3.13) and macOS (Python 3.12), validates the HA integration with hassfest, and builds multi-arch Docker images on `v*` tags.
+CI runs on Ubuntu (Python 3.10–3.13) and macOS (Python 3.12), installs `.[test]`, validates the HA integration with hassfest and HACS validation, and builds multi-arch Docker images on `v*` tags.
 
 ## FAQ
 
@@ -540,6 +585,18 @@ No. The bridge, CLI, HTTP API, MQTT, systemd, and Docker work independently. HA 
 **Why did `/on` return before the plug changed?**
 
 `pending: true` means the background worker is still confirming. Wait for `source: confirmed`, or inspect `/profiles` and the logs.
+
+**Why does the MQTT state topic not change immediately after a command?**
+
+MQTT publishes only cloud-confirmed state, so subscribers never see an unconfirmed optimistic value; the previous confirmed value stays retained while pending. REST still returns `pending: true` with optimistic state.
+
+**How do I change the HA bridge URL or token?**
+
+Use Reconfigure on the integration entry; an invalid token triggers HA reauth, so you only need to supply the new local token rather than remove and re-add the entry.
+
+**What if an existing install directory is not a git repository?**
+
+`install.sh --pip` renames it to `<dir>.backup-<time>` and clones fresh, keeping the old directory as a backup. This covers the N1's original manual install layout.
 
 **Why is `/status` sometimes cached?**
 
@@ -573,7 +630,7 @@ Or rerun `install.sh` (it preserves existing token/config); Docker users run `do
 
 **Where is the Docker image?**
 
-`ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.1` (multi-arch). Build locally from the repository if GHCR is unreachable.
+`ghcr.io/sd24dghe/sunlogin-c1pro-bridge:1.0.2` (multi-arch). Build locally from the repository if GHCR is unreachable.
 
 ## Related projects
 

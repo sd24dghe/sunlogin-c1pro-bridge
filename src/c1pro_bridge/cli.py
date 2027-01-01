@@ -71,7 +71,32 @@ def build_parser() -> argparse.ArgumentParser:
         help="publish Home Assistant MQTT discovery (default on)",
     )
     p_serve.add_argument("--mqtt-tls", action="store_true")
-    p_serve.add_argument("--mqtt-poll-interval", type=float, default=None)
+    p_serve.add_argument(
+        "--mqtt-ca-certs",
+        default=None,
+        help="CA bundle for MQTT TLS (default C1PRO_MQTT_CA_CERTS)",
+    )
+    p_serve.add_argument(
+        "--mqtt-certfile",
+        default=None,
+        help="client certificate for MQTT mTLS (default C1PRO_MQTT_CERTFILE)",
+    )
+    p_serve.add_argument(
+        "--mqtt-keyfile",
+        default=None,
+        help="client key for MQTT mTLS (default C1PRO_MQTT_KEYFILE)",
+    )
+    p_serve.add_argument(
+        "--mqtt-tls-insecure",
+        action="store_true",
+        help="disable MQTT TLS certificate verification (not recommended)",
+    )
+    p_serve.add_argument(
+        "--mqtt-poll-interval",
+        type=float,
+        default=None,
+        help="cloud status poll interval; minimum 30 seconds",
+    )
     p_serve.add_argument("--mqtt-client-id", default=None)
     p_serve.set_defaults(func=serve)
 

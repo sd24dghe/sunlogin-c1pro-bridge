@@ -1,7 +1,8 @@
 services:
   c1pro-bridge:
-    image: ghcr.io/sd24dghe/sunlogin-c1pro-bridge:${C1PRO_IMAGE_TAG:-1.0.1}
-    build: .
+    image: ghcr.io/sd24dghe/sunlogin-c1pro-bridge:${C1PRO_IMAGE_TAG:-1.0.2}
+    # For a local build use the overlay:
+    #   docker compose -f compose.yaml -f compose.build.yaml build
     restart: unless-stopped
     # Host networking keeps the QR login page and the LAN API reachable.
     network_mode: host

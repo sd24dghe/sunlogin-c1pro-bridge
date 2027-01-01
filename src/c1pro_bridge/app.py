@@ -17,11 +17,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .mqtt_bridge import MqttBridge, MqttConfig
+from .mqtt_bridge import MIN_MQTT_POLL_INTERVAL, MqttBridge, MqttConfig
 from .profiles import (
     ProfileConfigError,
     load_profiles,
@@ -30,7 +31,7 @@ from .profiles import (
     validate_profile_name,
 )
 
-__version__ = "1.0.1"
+__version__ = "1.0.2"
 
 PLUGIN_SCHEMA = "==smart-plug=="
 APP_ID = "kNUC97u86Zr7mt9xeZVl"
@@ -66,6 +67,9 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 TOKEN_REFRESH_MARGIN = max(0, _env_int("C1PRO_REFRESH_MARGIN", 600))
+FALLBACK_REFRESH_INTERVAL = max(
+    60.0, _env_float("C1PRO_FALLBACK_REFRESH_INTERVAL", 1800.0)
+)
 REFRESH_RETRY_INTERVAL = max(0.0, _env_float("C1PRO_REFRESH_RETRY_INTERVAL", 30.0))
 STATE_CACHE_TTL = max(0.0, _env_float("C1PRO_STATE_CACHE_TTL", 5.0))
 CONFIRM_TIMEOUT = max(0.0, _env_float("C1PRO_CONFIRM_TIMEOUT", 15.0))
@@ -108,15 +112,133 @@ def _is_timeout(exc: BaseException) -> bool:
     return False
 
 
+_SUCCESS_WORDS = {"1", "true", "ok", "success", "yes", "on", "done", "accepted", "成功", "操作成功", "请求成功"}
+_FAILURE_WORDS = {"0", "false", "fail", "failed", "error", "no", "off"}
+_NO_ERROR_WORDS = _SUCCESS_WORDS | {"0", "false", "none", "null"}
+
+
+def _short_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).replace("\n", " ").replace("\r", " ")[:48]
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _marker_success(value: Any, *, code: bool = False) -> bool | None:
+    """Return True/False for a status marker, or None when it is not one.
+
+    ``code`` is special: some Oray endpoints use a non-numeric ``code`` field as
+    the authorization grant value, not as a numeric status code.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    number = _number(value)
+    if number is not None:
+        if code:
+            return number in (0.0, 200.0)
+        return number != 0.0
+    text = str(value).strip().casefold()
+    if not text:
+        return None
+    if text in _SUCCESS_WORDS:
+        return True
+    if text in _FAILURE_WORDS:
+        return False
+    if code:
+        # /authorize/code returns an opaque grant code in this field.
+        return True
+    return None
+
+
+def _has_success_marker(parsed: dict[str, Any]) -> bool:
+    if _marker_success(parsed.get("result")) is True:
+        return True
+    if _marker_success(parsed.get("code"), code=True) is True:
+        return True
+    for key in ("success", "ok"):
+        if _marker_success(parsed.get(key)) is True:
+            return True
+    for key in (
+        "access_token",
+        "refresh_token",
+        "devices",
+        "response",
+        "qrdata",
+        "key",
+        "qr_url",
+        "qrUrl",
+    ):
+        if parsed.get(key) not in (None, "", [], {}):
+            return True
+    return False
+
+
+def api_error(parsed: dict[str, Any] | None) -> str:
+    """Extract an API-level error without treating success fields as failures.
+
+    Oray endpoints use both ``{"result": 1}`` and ``{"code": 0}`` for success;
+    the legacy loop treated those successful values as exceptions. Explicit
+    error fields win, then failure status codes. A message is only used as a
+    last resort when the payload has no success marker at all.
+    """
+    if not isinstance(parsed, dict) or not parsed:
+        return ""
+    for key in ("error", "error_code", "errcode"):
+        value = parsed.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            text = value.strip()
+            if not text or text.casefold() in _NO_ERROR_WORDS:
+                continue
+            return f"{key}={_short_value(text)}"
+        if isinstance(value, bool):
+            if value:
+                return f"{key}=true"
+            continue
+        if isinstance(value, (int, float)) and value == 0:
+            continue
+        if value in ("", [], {}):
+            continue
+        return f"{key}={_short_value(value)}"
+    if "code" in parsed and _marker_success(parsed["code"], code=True) is False:
+        return f"code={_short_value(parsed['code'])}"
+    if "result" in parsed and _marker_success(parsed["result"]) is False:
+        return f"result={_short_value(parsed['result'])}"
+    for key in ("success", "ok"):
+        if _marker_success(parsed.get(key)) is False:
+            return f"{key}=false"
+    if not _has_success_marker(parsed):
+        for key in ("message", "msg"):
+            value = parsed.get(key)
+            if isinstance(value, str):
+                text = value.strip()
+                if text and text.casefold() not in _SUCCESS_WORDS:
+                    return f"{key}={_short_value(text)}"
+    return ""
+
+
 def error_from(parsed: dict[str, Any] | None, fallback: str) -> str:
     if not parsed:
         return fallback
-    for key in ("error", "error_code", "errcode", "code", "result", "message"):
-        value = parsed.get(key)
-        if value not in (None, "", 0, False):
-            code = str(value).replace("\n", " ").replace("\r", " ")[:48]
-            return f"{key}={code}"
-    return fallback
+    return api_error(parsed) or fallback
 
 
 def _read_response(body: bytes) -> dict[str, Any] | None:
@@ -280,6 +402,9 @@ def smartplugs(token: str, timeout: float) -> list[dict[str, Any]]:
     )
     if not ok or not parsed:
         raise ControlError(f"devices_{error}")
+    api_err = api_error(parsed)
+    if api_err:
+        raise ControlError(f"devices_{api_err}")
     devices = parsed.get("devices")
     if isinstance(devices, dict):
         items = list(devices.values())
@@ -380,9 +505,10 @@ def relay_state(data: dict[str, Any]) -> int | None:
 
 
 def response_message(ok: bool, data: dict[str, Any] | None, error: str) -> str:
-    if ok and data is not None:
-        return error_from(data, "unknown_error")
-    return error_from(data, error)
+    api_err = api_error(data) if data is not None else ""
+    if api_err:
+        return api_err
+    return error or "unknown_error"
 
 
 class CredentialStore:
@@ -565,7 +691,16 @@ def _bridge_token() -> str:
     if not path:
         return ""
     try:
-        return Path(path).read_text(encoding="utf-8").strip()
+        token_path = Path(path)
+        mode = token_path.stat().st_mode & 0o777
+        if mode & 0o077:
+            LOGGER.warning(
+                "C1PRO_BRIDGE_TOKEN_FILE %s is readable by group/others (%o); "
+                "chmod 600 is recommended",
+                path,
+                mode,
+            )
+        return token_path.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
 
@@ -739,6 +874,7 @@ class BridgeState:
         self._auth_retry_interval = AUTH_RETRY_INTERVAL
         self._last_auth_attempt = 0.0
         self._last_refresh_attempt = 0.0
+        self._token_anchor = 0.0
         self._lock = threading.RLock()
 
     def _get_credential(self, key: str, env_name: str = "") -> str:
@@ -782,6 +918,7 @@ class BridgeState:
                 "refresh_token": tokens.get("refresh_token", ""),
             }
         )
+        self._token_anchor = time.monotonic()
 
     def _qr_or_raise(self, exc: ControlError) -> dict[str, str]:
         code = str(exc).casefold()
@@ -798,7 +935,11 @@ class BridgeState:
     def _needs_refresh(self, token: str) -> bool:
         exp = _jwt_expiry(token)
         if exp is None:
-            return False
+            # Opaque tokens have no local expiry. Refresh on first use and then
+            # at the fallback interval instead of waiting for a 401.
+            if self._token_anchor == 0.0:
+                return True
+            return time.monotonic() - self._token_anchor >= FALLBACK_REFRESH_INTERVAL
         return time.time() >= exp - TOKEN_REFRESH_MARGIN
 
     def _token_expired(self, token: str) -> bool:
@@ -844,6 +985,7 @@ class BridgeState:
                     devices = None
                 if devices is not None:
                     self.token = access
+                    self._token_anchor = time.monotonic()
                     if self.require_device:
                         self._apply_device(devices)
                     self.last_error = ""
@@ -921,8 +1063,6 @@ class BridgeState:
         ok, data, error = plug_request(
             self.token, self.sn, api_name, self.timeout, extra
         )
-        if ok and not _auth_error(data, error):
-            return ok, data, error
         if not _auth_error(data, error):
             return ok, data, error
         self.authenticate(force_refresh=True)
@@ -1002,8 +1142,9 @@ class BridgeState:
         )
         if not ok or data is None:
             raise ControlError(response_message(ok, data, error))
-        if "result" in data and bool(data["result"]):
-            raise ControlError(error_from(data, "set_failed"))
+        api_err = api_error(data)
+        if api_err:
+            raise ControlError(api_err)
 
     def request_state(self, value: int) -> tuple[int, dict[str, Any]]:
         if value not in (0, 1):
@@ -1031,8 +1172,9 @@ class BridgeState:
             )
             if not ok or data is None:
                 raise ControlError(response_message(ok, data, error))
-            if "result" in data and bool(data["result"]):
-                raise ControlError(error_from(data, "set_failed"))
+            api_err = api_error(data)
+            if api_err:
+                raise ControlError(api_err)
         except ControlError as exc:
             with self._lock:
                 if self._desired == target:
@@ -1171,12 +1313,29 @@ class BridgePool:
         return list(self.states.values())
 
     def profile_infos(self, refresh: bool = False) -> list[dict[str, Any]]:
-        infos: list[dict[str, Any]] = []
-        for state in self.all_states():
-            info = state.profile_info()
-            if refresh and state.sn:
+        states = self.all_states()
+        infos = [state.profile_info() for state in states]
+        if not refresh:
+            return infos
+        pending = [
+            (index, state)
+            for index, state in enumerate(states)
+            if state.sn
+        ]
+        if not pending:
+            return infos
+        workers = min(4, len(pending))
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="c1pro-profile-poll"
+        ) as executor:
+            futures = {
+                executor.submit(state.poll_status, True): (index, state)
+                for index, state in pending
+            }
+            for future, (index, _state) in futures.items():
+                info = infos[index]
                 try:
-                    value, meta = state.poll_status(force=True)
+                    value, meta = future.result()
                 except ControlError as exc:
                     info["state"] = "unknown"
                     info["error"] = str(exc)
@@ -1185,16 +1344,62 @@ class BridgePool:
                     info["pending"] = bool(meta.get("pending"))
                     info["source"] = str(meta.get("source", ""))
                     info["error"] = ""
-            infos.append(info)
         return infos
 
 
+_AUTH_ERROR_MARKERS = (
+    "new_device_alert",
+    "token_verify_fail",
+    "token_expired",
+    "expired_token",
+    "invalid_token",
+    "invalid_grant",
+    "token expired",
+    "expired token",
+    "token has expired",
+    "unauthorized",
+    "unauthenticated",
+    "not_authorized",
+    "access_denied",
+    "forbidden",
+)
+
+
 def _auth_error(data: dict[str, Any] | None, error: str) -> bool:
-    text = f"{error} {data or ''}".casefold()
-    return any(
-        marker in text
-        for marker in ("unauthorized", "token", "expire", "401", "403")
-    )
+    """Return True only for structured authentication/authorization failures.
+
+    Do not search arbitrary message text for "token" or "expire": a transient
+    socket timeout should not discard a valid session and trigger a new-device
+    login. Forwarded HTTP 401/403 failures are handled explicitly.
+    """
+    lowered = (error or "").strip().casefold()
+    if lowered.startswith(("http=401", "http=403")):
+        return True
+    if not isinstance(data, dict):
+        return False
+    for key in ("error", "error_code", "errcode", "code"):
+        value = data.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        if isinstance(value, (int, float)):
+            if int(value) in (401, 403):
+                return True
+            continue
+        text = str(value).strip().casefold()
+        if not text:
+            continue
+        if text.isdigit() and int(text) in (401, 403):
+            return True
+        if any(marker in text for marker in _AUTH_ERROR_MARKERS):
+            return True
+    return False
+
+
+class BridgeHTTPServer(ThreadingHTTPServer):
+    """Keep-alive capable server with daemon request threads."""
+
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 def _bridge_handler(pool: BridgePool, auth_token: str):
@@ -1204,12 +1409,14 @@ def _bridge_handler(pool: BridgePool, auth_token: str):
         def log_message(self, _format: str, *_args: Any) -> None:
             return
 
+        protocol_version = "HTTP/1.1"
+
         def send_json(self, status: int, payload: dict[str, Any]) -> None:
             body = json.dumps(
                 payload, ensure_ascii=True, separators=(",", ":")
             ).encode("utf-8")
             self.send_response(status)
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -1506,11 +1713,31 @@ def _start_mqtt(pool: BridgePool, args: Any) -> Any:
             getattr(args, "mqtt_tls", False)
             or _env_bool("C1PRO_MQTT_TLS", False)
         )
+        ca_certs = (
+            getattr(args, "mqtt_ca_certs", None)
+            or os.environ.get("C1PRO_MQTT_CA_CERTS")
+            or ""
+        )
+        certfile = (
+            getattr(args, "mqtt_certfile", None)
+            or os.environ.get("C1PRO_MQTT_CERTFILE")
+            or ""
+        )
+        keyfile = (
+            getattr(args, "mqtt_keyfile", None)
+            or os.environ.get("C1PRO_MQTT_KEYFILE")
+            or ""
+        )
+        tls_insecure = bool(
+            getattr(args, "mqtt_tls_insecure", False)
+            or _env_bool("C1PRO_MQTT_TLS_INSECURE", False)
+        )
         poll_interval = getattr(args, "mqtt_poll_interval", None)
         if poll_interval is None:
             poll_interval = float(
                 os.environ.get("C1PRO_MQTT_POLL_INTERVAL") or 30
             )
+        poll_interval = max(MIN_MQTT_POLL_INTERVAL, float(poll_interval))
         client_id = (
             getattr(args, "mqtt_client_id", None)
             or os.environ.get("C1PRO_MQTT_CLIENT_ID")
@@ -1525,15 +1752,20 @@ def _start_mqtt(pool: BridgePool, args: Any) -> Any:
             discovery_prefix=discovery_prefix,
             discovery=discovery,
             tls=tls,
-            poll_interval=max(1.0, poll_interval),
+            poll_interval=poll_interval,
             client_id=client_id,
             bridge_version=__version__,
+            ca_certs=ca_certs,
+            certfile=certfile,
+            keyfile=keyfile,
+            tls_insecure=tls_insecure,
         )
         manager = MqttBridge(pool, config)
         manager.start()
         print(
             f"mqtt=enable host={host}:{port} "
-            f"prefix={config.topic_prefix} discovery={int(config.discovery)}",
+            f"prefix={config.topic_prefix} discovery={int(config.discovery)} "
+            f"tls={int(config.tls)} poll={manager.poll_interval:.0f}s",
             flush=True,
         )
         return manager
@@ -1600,7 +1832,7 @@ def serve(args: Any) -> int:
         return 1
 
     try:
-        server = ThreadingHTTPServer((host, port), _bridge_handler(pool, token))
+        server = BridgeHTTPServer((host, port), _bridge_handler(pool, token))
     except OSError as exc:
         print(f"error=bind_failed:{exc}"[:MAX_OUTPUT])
         return 2

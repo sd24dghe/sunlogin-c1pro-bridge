@@ -2,6 +2,68 @@
 
 All notable changes to this project are documented here.
 
+## [1.0.2] - 2027-01-02
+
+### Fixed
+
+- **API success responses no longer become errors.** `error_from`/`response_message`
+  now treat `{"result": 1}` and `{"code": 0, ...}` as success; failure fields
+  (`error`, `error_code`, `errcode`, failure `result`/`code`) are parsed
+  structurally. `set_state` and the optimistic command worker no longer raise
+  on successful `result: 1` responses; `smartplugs` detects API-level failures.
+- **No more transient "token" substring reauth.** `_auth_error` only treats
+  explicit HTTP 401/403 or structured auth error codes/markers
+  (`token_verify_fail`, `new_device_alert`, `token_expired`, etc.) as auth
+  failures. Socket timeouts and arbitrary message text no longer discard a
+  valid session.
+- **MQTT no longer publishes optimistic state.** State topics are published
+  only after cloud confirmation; the last confirmed value remains retained
+  while a command is pending. REST still returns `pending: true`.
+- **MQTT polling is protected.** Minimum 30-second interval, at most four
+  concurrent profile polls, and per-profile exponential backoff (cap 300s).
+- Token files that are group/world readable now log a warning; HTTP responses
+  use `application/json; charset=utf-8` and HTTP/1.1 keep-alive.
+- Profile refresh (`/profiles?refresh=1`) polls profiles concurrently with a
+  bounded worker pool instead of strictly sequentially.
+
+### Added
+
+- **Home Assistant integration tests** (`tests/test_ha_component.py`), using
+  lightweight HA stubs: API client current/legacy/auth paths, coordinator
+  updates/auth failures, dynamic profile switch discovery, config flow
+  user/reauth/reconfigure, and setup/unload.
+- **HA reauth and reconfigure flows**: token failures raise
+  `ConfigEntryAuthFailed`; users can reconfigure bridge URL/token without
+  deleting the entry. New profiles are added to the switch platform at runtime.
+- **MQTT TLS configuration**: `--mqtt-ca-certs`, `--mqtt-certfile`,
+  `--mqtt-keyfile`, `--mqtt-tls-insecure` and matching `C1PRO_MQTT_*` variables.
+- **Installer hardening**:
+  - automatic backup and re-clone of existing non-git install directories;
+  - systemd preflight (pip mode) and Docker auto-selection on non-systemd hosts;
+  - sync of explicitly passed token/port/match/sn/MQTT values while preserving
+    existing token/device/MQTT settings;
+  - `--image` written to `.env` as `C1PRO_IMAGE`;
+  - detection of both default and `profiles/<name>/credentials.json`;
+  - `--profile NAME` login support;
+  - apt-get update at most once per run; BusyBox-friendly path operations;
+  - `uninstall.sh` for pip/systemd and Docker installs, with optional `--purge`.
+- `compose.yaml` is image-only by default; `compose.build.yaml` is the explicit
+  local-build overlay.
+- `C1PRO_FALLBACK_REFRESH_INTERVAL` (default 1800s) for opaque tokens without JWT
+  `exp`, so they refresh on first use and then periodically.
+- HACS validation workflow and `.[test]` extra (`aiohttp`, `voluptuous`).
+- Tests for installer env-file sync, credentials detection, and compose layout.
+
+### Changed
+
+- Home Assistant minimum version is now 2024.11.0 (reauth/reconfigure helpers).
+- `iot_class: local_polling` is documented as "HA polls the local bridge; the
+  bridge still polls the Sunlogin cloud" (not offline control).
+- CI installs `.[test]` and compiles both `src` and `custom_components`.
+- README now documents the installer systemd/Docker requirements, HACS layout,
+  reauth/reconfigure, MQTT confirmed-state behavior, TLS options, and uninstall.
+- Test suite now has **56 tests** (all run; paho is a core dependency).
+
 ## [1.0.1] - 2027-01-02
 
 ### Added
@@ -105,6 +167,7 @@ All notable changes to this project are documented here.
 - Initial release: local HTTP API, CLI, password/QR login, token refresh,
   credential storage, loopback/LAN modes, and a systemd example.
 
+[1.0.2]: https://github.com/sd24dghe/sunlogin-c1pro-bridge/releases/tag/v1.0.2
 [1.0.1]: https://github.com/sd24dghe/sunlogin-c1pro-bridge/releases/tag/v1.0.1
 [0.2.0]: https://github.com/sd24dghe/sunlogin-c1pro-bridge/compare/7fa1db4...e5b9d5d
 [0.1.0]: https://github.com/sd24dghe/sunlogin-c1pro-bridge/commit/7fa1db4

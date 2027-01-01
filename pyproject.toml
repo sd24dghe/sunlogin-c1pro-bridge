@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sunlogin-c1pro-bridge"
-version = "1.0.1"
+version = "1.0.2"
 description = "Local HTTP control bridge for Sunlogin C1Pro smart plugs"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,6 +23,9 @@ classifiers = [
   "Topic :: Home Automation",
 ]
 dependencies = ["qrcode>=7.4", "paho-mqtt>=2.0"]
+
+[project.optional-dependencies]
+test = ["aiohttp>=3.9", "voluptuous>=0.13"]
 
 [project.urls]
 Homepage = "https://github.com/sd24dghe/sunlogin-c1pro-bridge"

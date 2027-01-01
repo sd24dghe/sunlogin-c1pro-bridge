@@ -12,16 +12,41 @@
           "url": "例如 http://192.168.1.50:8787",
           "token": "只监听回环地址时可留空；局域网模式必须填写。"
         }
+      },
+      "reauth_confirm": {
+        "title": "重新验证向日葵 C1Pro 桥接",
+        "description": "桥接 {url} 的本地 API Token 已失效，请输入新的 Token。",
+        "data": {
+          "token": "桥接 Token"
+        },
+        "data_description": {
+          "token": "在桥接服务上通过 C1PRO_BRIDGE_TOKEN 配置的 Token。"
+        }
+      },
+      "reconfigure": {
+        "title": "重新配置向日葵 C1Pro 桥接",
+        "description": "修改桥接地址或本地 API Token。",
+        "data": {
+          "url": "桥接地址",
+          "token": "桥接 Token"
+        },
+        "data_description": {
+          "url": "例如 http://192.168.1.50:8787",
+          "token": "仅本机回环时可留空；局域网模式必须填写。"
+        }
       }
     },
     "error": {
       "invalid_url": "请输入 http:// 或 https:// 开头的地址。",
       "invalid_auth": "桥接服务拒绝了该 Token。",
       "cannot_connect": "无法连接桥接服务，请检查地址和网络。",
-      "unknown": "发生未知错误。"
+      "unknown": "发生未知错误。",
+      "already_configured": "这个桥接地址已经配置过了。"
     },
     "abort": {
-      "already_configured": "这个桥接服务已经添加过了。"
+      "already_configured": "这个桥接服务已经添加过了。",
+      "reauth_successful": "重新验证成功。",
+      "reconfigure_successful": "重新配置成功。"
     }
   }
 }

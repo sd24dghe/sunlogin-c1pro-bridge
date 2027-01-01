@@ -1,0 +1,8 @@
+# Local-build overlay. Use with the main compose file:
+#   docker compose -f compose.yaml -f compose.build.yaml build
+services:
+  c1pro-bridge:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${C1PRO_BASE_IMAGE:-python:3.12-slim}

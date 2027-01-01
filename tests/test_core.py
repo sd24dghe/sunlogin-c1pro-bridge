@@ -47,6 +47,21 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(app.error_from({"error": "boom"}, "fallback"), "error=boom")
         self.assertEqual(app.error_from({"code": 7}, "fallback"), "code=7")
         self.assertEqual(app.error_from(None, "fallback"), "fallback")
+        # Success payloads must not be converted into errors.
+        self.assertEqual(app.error_from({"result": 1}, "fallback"), "fallback")
+        self.assertEqual(app.error_from({"code": 0, "access_token": "x"}, "fallback"), "fallback")
+        self.assertEqual(app.error_from({"message": "success"}, "fallback"), "fallback")
+        self.assertEqual(app.error_from({"result": 0}, "fallback"), "result=0")
+        self.assertEqual(app.error_from({"message": "boom"}, "fallback"), "message=boom")
+
+    def test_response_message_success_is_not_result_one(self) -> None:
+        self.assertNotEqual(app.response_message(True, {"result": 1}, ""), "result=1")
+        self.assertEqual(app.response_message(True, {"result": 1}, ""), "unknown_error")
+        self.assertEqual(app.response_message(True, {"result": 0}, ""), "result=0")
+        self.assertEqual(
+            app.response_message(False, None, "network=TimeoutError"),
+            "network=TimeoutError",
+        )
 
     def test_select_device(self) -> None:
         devices = [
@@ -67,8 +82,14 @@ class CoreTests(unittest.TestCase):
 
     def test_auth_error_markers(self) -> None:
         self.assertTrue(app._auth_error(None, "http=401"))
+        self.assertTrue(app._auth_error(None, "http=403"))
         self.assertTrue(app._auth_error({"error": "token_expired"}, "error=token_expired"))
+        self.assertTrue(app._auth_error({"error": "lt/new_device_alert"}, ""))
+        self.assertTrue(app._auth_error({"code": 401}, ""))
         self.assertFalse(app._auth_error({"response": [{"index": 0, "status": 1}]}, ""))
+        self.assertFalse(app._auth_error({"result": 1, "message": "token expired"}, ""))
+        self.assertFalse(app._auth_error(None, "network=TimeoutError: token expired"))
+        self.assertFalse(app._auth_error({"error": "socket timeout while talking to token service"}, ""))
 
     def test_file_store_permissions_and_atomic_update(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -214,6 +235,7 @@ class CoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "token"
             path.write_text(" file-token \n", encoding="utf-8")
+            path.chmod(0o600)
             with mock.patch.dict(
                 os.environ,
                 {"C1PRO_BRIDGE_TOKEN": "", "C1PRO_BRIDGE_TOKEN_FILE": str(path)},
@@ -323,6 +345,26 @@ class CoreTests(unittest.TestCase):
         refresh.assert_called_once()
         self.assertEqual(state.token, "new-access")
 
+    def test_opaque_token_fallback_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            store.update({"refresh_token": "old-refresh"})
+            state = app.BridgeState(
+                store, match=None, sn=None, timeout=6.0, qr_port=8789
+            )
+            state.token = "opaque-access"
+            self.assertTrue(state._needs_refresh("opaque-access"))
+            with mock.patch.object(
+                app,
+                "refresh_tokens",
+                return_value={"access_token": "new-access", "refresh_token": "new-refresh"},
+            ) as refresh:
+                self.assertTrue(state._refresh_if_due_locked())
+            refresh.assert_called_once_with("opaque-access", "old-refresh", 6.0)
+            self.assertEqual(state.token, "new-access")
+            self.assertGreater(state._token_anchor, 0.0)
+            self.assertFalse(state._needs_refresh("new-opaque-access"))
+
     def test_status_cache_and_force_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = app.CredentialStore(tmp, use_keychain=False)
@@ -340,7 +382,7 @@ class CoreTests(unittest.TestCase):
 
             def fake_plug(token, sn, api_name, timeout, extra=None):
                 calls.append(api_name)
-                return True, {"response": [{"index": 0, "status": 1}]}, ""
+                return True, {"result": 1, "response": [{"index": 0, "status": 1}]}, ""
 
             with mock.patch.object(app, "plug_request", fake_plug):
                 value, meta = state.poll_status()
@@ -378,8 +420,8 @@ class CoreTests(unittest.TestCase):
                 if api_name == "set_plug_status":
                     if mode["fail"]:
                         return False, {"error": "boom"}, "error=boom"
-                    return True, {"result": False}, ""
-                return True, {"response": [{"index": 0, "status": 0}]}, ""
+                    return True, {"result": 1}, ""
+                return True, {"result": 1, "response": [{"index": 0, "status": 0}]}, ""
 
             with mock.patch.object(app, "plug_request", fake_plug):
                 value, meta = state.request_state(0)
@@ -403,6 +445,58 @@ class CoreTests(unittest.TestCase):
                 self.assertFalse(state.pending)
                 self.assertEqual(state.current_state()[0], 0)
                 self.assertEqual(state.current_state()[1]["source"], "error")
+
+    def test_set_state_success_and_api_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            state = app.BridgeState(
+                store, match=None, sn=None, timeout=6.0, qr_port=8789
+            )
+            state.token = "token"
+            state.sn = "SN1234"
+            with mock.patch.object(
+                app, "plug_request", return_value=(True, {"result": 1}, "")
+            ):
+                state.set_state(1)
+            with mock.patch.object(
+                app, "plug_request", return_value=(True, {"result": 0}, "")
+            ):
+                with self.assertRaises(app.ControlError) as ctx:
+                    state.set_state(1)
+            self.assertEqual(str(ctx.exception), "result=0")
+
+    def test_request_retries_only_structured_auth_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = app.CredentialStore(tmp, use_keychain=False)
+            state = app.BridgeState(
+                store, match=None, sn=None, timeout=6.0, qr_port=8789
+            )
+            state.token = "token"
+            state.sn = "SN1234"
+            with mock.patch.object(
+                app,
+                "plug_request",
+                return_value=(False, None, "network=TimeoutError"),
+            ) as plug, mock.patch.object(state, "authenticate") as authenticate:
+                ok, _data, error = state._request_locked("get_plug_status")
+            self.assertFalse(ok)
+            self.assertEqual(error, "network=TimeoutError")
+            authenticate.assert_not_called()
+            plug.assert_called_once()
+
+            with mock.patch.object(
+                app,
+                "plug_request",
+                side_effect=[
+                    (False, {"error": "token_expired"}, "error=token_expired"),
+                    (True, {"result": 1}, ""),
+                ],
+            ) as plug, mock.patch.object(state, "authenticate") as authenticate:
+                ok, _data, error = state._request_locked("get_plug_status")
+            self.assertTrue(ok)
+            self.assertEqual(error, "")
+            authenticate.assert_called_once_with(force_refresh=True)
+            self.assertEqual(plug.call_count, 2)
 
     def test_profiles_loader_and_pool_builder(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

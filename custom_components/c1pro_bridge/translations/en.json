@@ -12,16 +12,41 @@
           "url": "For example http://192.168.1.50:8787",
           "token": "Optional for a loopback-only bridge; required for LAN mode."
         }
+      },
+      "reauth_confirm": {
+        "title": "Re-authenticate Sunlogin C1Pro Bridge",
+        "description": "The bridge token for {url} is no longer valid. Enter a new local API token.",
+        "data": {
+          "token": "Bridge token"
+        },
+        "data_description": {
+          "token": "The token configured in C1PRO_BRIDGE_TOKEN on the bridge."
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Sunlogin C1Pro Bridge",
+        "description": "Update the bridge URL and/or local API token.",
+        "data": {
+          "url": "Bridge URL",
+          "token": "Bridge token"
+        },
+        "data_description": {
+          "url": "For example http://192.168.1.50:8787",
+          "token": "Optional for a loopback-only bridge; required for LAN mode."
+        }
       }
     },
     "error": {
       "invalid_url": "Enter an http:// or https:// URL.",
       "invalid_auth": "The bridge rejected this token.",
       "cannot_connect": "Cannot reach the bridge. Check the URL and network.",
-      "unknown": "Unexpected error."
+      "unknown": "Unexpected error.",
+      "already_configured": "This bridge URL is already configured."
     },
     "abort": {
-      "already_configured": "This bridge is already configured."
+      "already_configured": "This bridge is already configured.",
+      "reauth_successful": "Re-authentication was successful.",
+      "reconfigure_successful": "Reconfiguration was successful."
     }
   }
 }
